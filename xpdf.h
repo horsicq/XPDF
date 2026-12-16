@@ -151,6 +151,7 @@ public:
     QString getSuspiciousInfoString(QList<XPART> *pListObjects, PDSTRUCT *pPdStruct = nullptr);
     // Encryption: descriptor ("Standard V4 R4 128-bit AESV2 P=...") or empty. isEncrypted() overrides the
     // XBinary virtual so FILEFORMATINFO::bIsEncrypted (and thus Formats/SpecAbstract/DiE) reports it.
+    QString getDocumentInfo(const QString &key, PDSTRUCT *pPdStruct = nullptr);
     QString getEncryption(PDSTRUCT *pPdStruct = nullptr);
     bool isEncrypted() override;
 
@@ -201,6 +202,9 @@ private:
     static QByteArray _getRawBytesByKey(const QList<QString> *pListParts, const QString &sKey);
     QByteArray findTrailerID(PDSTRUCT *pPdStruct);
     // Object id of the trailer's /Encrypt indirect reference (newest trailer wins). -1 if none.
+    QString getDocumentInfoPrimary(const QString &key, PDSTRUCT *pPdStruct);
+    QMap<QString, QString> getXmpDocumentInfo(PDSTRUCT *pPdStruct);
+    QList<QString> getTrailerParts(const STARTHREF &entry, PDSTRUCT *pPdStruct);
     qint64 findTrailerEncryptId(PDSTRUCT *pPdStruct);
     // Index in pListObjects of the authoritative Standard /Encrypt dictionary: the object the trailer /Encrypt
     // points at (newest revision), else the first "/Filter /Standard" match. -1 if none.
@@ -213,11 +217,15 @@ private:
 private:
     INTERNAL_INFO m_internalInfo;
 
+    bool m_bXmpInfoScanned = false;
+    QMap<QString, QString> m_xmpInfo;
     bool m_bStructScanned;
     qint64 m_nHeaderOffset;
     QList<STARTHREF> m_listStartHrefs;
     QList<OBJECT> m_listObjectsCache;
     QMap<quint64, qint64> m_mapObjIdOffset;
+    QMap<quint64, QPair<quint64, quint64>> m_mapLatestCompressed;
+    QMap<quint64, qint64> m_mapLatestDirect;
 
     bool m_bDecryptChecked;
     bool m_bDecryptReady;

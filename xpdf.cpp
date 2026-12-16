@@ -21,6 +21,7 @@
 #include "xpdf.h"
 #include "xdecompress.h"
 #include <QBuffer>
+#include <QXmlStreamReader>
 #include <QRegularExpression>
 #include <QTimeZone>
 #include <limits>
@@ -974,6 +975,8 @@ QList<XPDF::OBJECT> XPDF::getObjectsFromXrefStream(qint64 nXrefOffset, bool *pbI
     QSet<qint64> stVisited;
     QSet<quint64> stSeenIds;
     qint64 nCurrentXref = nXrefOffset;
+    m_mapLatestCompressed.clear();
+    m_mapLatestDirect.clear();
 
     while (bProgressOwnerAlive && (nCurrentXref >= 0) && (nCurrentXref < nFileSize) && (!stVisited.contains(nCurrentXref)) && XBinary::isPdStructNotCanceled(pPdStruct)) {
         stVisited.insert(nCurrentXref);
@@ -1099,6 +1102,11 @@ QList<XPDF::OBJECT> XPDF::getObjectsFromXrefStream(qint64 nXrefOffset, bool *pbI
                 const quint64 nField1 = (nW0 == 0) ? 1 : readBEValue(pData, nBase, nW0);  // entry type (default 1)
                 const quint64 nField2 = readBEValue(pData, nBase + nW0, nW1);             // offset (type 1) / objstm id (type 2)
                 const quint64 nObjId = static_cast<quint64>(nStartId + k);
+                if (nCurrentXref == nXrefOffset) {
+                    if (nField1 == 0) m_mapLatestDirect.insert(nObjId, -1);
+                    if (nField1 == 1 && nField2 > 0 && nField2 < quint64(nFileSize)) m_mapLatestDirect.insert(nObjId, qint64(nField2));
+                    if (nField1 == 2) m_mapLatestCompressed.insert(nObjId, qMakePair(nField2, readBEValue(pData, nBase + nW0 + nW1, nW2)));
+                }
 
                 if (nField1 == 1) {
                     const qint64 nObjOffset = static_cast<qint64>(nField2);
@@ -2771,39 +2779,13 @@ QString XPDF::getInfo(PDSTRUCT *pPdStruct)
     const QString sEncryption = getEncryptionInfoString(&listObjects, pPdStruct);
     if (!isPdStructLifetimeAlive(progressLifetime)) return {};
     // Populate m_security (V/R/P and the derived key) before reading permissions/metadata below.
-    const bool bDecrypted = !sEncryption.isEmpty() && setupDecryption(QByteArray(), pPdStruct);
+    if (!sEncryption.isEmpty()) setupDecryption(QByteArray(), pPdStruct);
     if (!isPdStructLifetimeAlive(progressLifetime)) return {};
     if (!sEncryption.isEmpty()) {
         listLines << (tr("Encrypted") + ": " + sEncryption);
         if (m_security.nR != 0) {
             listLines << (tr("Permissions") + ": " + XPDFCrypt::permissionsToString(m_security.nP));
         }
-    }
-
-    if (sEncryption.isEmpty()) {
-        const QString sMeta = getMetaInfoString(&listObjects, pPdStruct);
-        if (!isPdStructLifetimeAlive(progressLifetime)) return {};
-        if (!sMeta.isEmpty()) {
-            listLines << sMeta;
-        }
-    } else if (bDecrypted) {
-        // Describe how the file was unlocked: empty user password, a recovered weak password, or owner password.
-        QString sHow;
-        if (m_baDecryptPassword.isEmpty()) {
-            sHow = tr("empty user password");
-        } else if (m_bDecryptOwner) {
-            sHow = tr("owner password") + ": " + QString::fromLatin1(m_baDecryptPassword);
-        } else {
-            sHow = tr("user password") + ": " + QString::fromLatin1(m_baDecryptPassword);
-        }
-        listLines << (tr("Decrypted") + " (" + sHow + ")");
-        const QString sDecMeta = getDecryptedMetaInfoString(&listObjects, pPdStruct);
-        if (!isPdStructLifetimeAlive(progressLifetime)) return {};
-        if (!sDecMeta.isEmpty()) {
-            listLines << sDecMeta;
-        }
-    } else {
-        listLines << (tr("Metadata") + ": " + tr("encrypted"));
     }
 
     const QString sLinearized = getLinearizedInfoString(&listObjects, pPdStruct);
@@ -3063,11 +3045,29 @@ QString XPDF::getEncryptionInfoString(QList<XPART> *pListObjects, PDSTRUCT *pPdS
         }
         sResult += QLatin1Char(' ') + sCFM;
         if (!vP.var.isNull()) {
-            sResult += QString(" P=%1").arg(vP.var.toLongLong());
+            const qint64 p = vP.var.toLongLong();
+            sResult += QString(" P=%1").arg((p >= 0x80000000LL && p <= 0xffffffffLL) ? p - 0x100000000LL : p);
         }
     }
 
     return sResult;
+}
+
+namespace {
+int trailerKeyIndex(const QList<QString> &parts, const QString &key)
+{
+    int dictionaries = 0, arrays = 0;
+    for (int i = 0; i < parts.size(); ++i) {
+        const QString &t = parts.at(i);
+        if (t == QLatin1String("<<")) ++dictionaries;
+        else if (t == QLatin1String(">>")) --dictionaries;
+        else if (t == QLatin1String("[")) ++arrays;
+        else if (t == QLatin1String("]")) --arrays;
+        else if (dictionaries == 1 && arrays == 0 && t == key) return i;
+        if (dictionaries < 0 || arrays < 0) return -1;
+    }
+    return -1;
+}
 }
 
 QString XPDF::getEncryption(PDSTRUCT *pPdStruct)
@@ -3083,7 +3083,13 @@ QString XPDF::getEncryption(PDSTRUCT *pPdStruct)
     if (!isPdStructLifetimeAlive(progressLifetime)) return {};
     const QString result = getEncryptionInfoString(&listObjects, pPdStruct);
     if (!isPdStructLifetimeAlive(progressLifetime)) return {};
-    return result;
+    if (!result.isEmpty()) return result;
+    for (qint32 i = m_listStartHrefs.size() - 1; i >= 0; --i) {
+        const QList<QString> parts = getTrailerParts(m_listStartHrefs.at(i), pPdStruct);
+        const int at = trailerKeyIndex(parts, QLatin1String("/Encrypt"));
+        if (at >= 0) return (at + 1 < parts.size() && parts.at(at + 1) != QLatin1String("null")) ? QStringLiteral("Unknown security handler") : QString();
+    }
+    return {};
 }
 
 bool XPDF::isEncrypted()
@@ -3156,62 +3162,41 @@ QByteArray XPDF::findTrailerID(PDSTRUCT *pPdStruct)
     return QByteArray();
 }
 
+QList<QString> XPDF::getTrailerParts(const STARTHREF &entry, PDSTRUCT *pPdStruct)
+{
+    QList<QString> parts;
+    if (entry.bIsObject) return handleXpart(entry.nXrefOffset, 0, 512, pPdStruct, false, &m_mapObjIdOffset).listParts;
+    if (!entry.bIsXref || entry.nFooterOffset <= entry.nXrefOffset || entry.nFooterOffset - entry.nXrefOffset > 16 * 1024 * 1024) return parts;
+    QByteArray section = read_array(entry.nXrefOffset, entry.nFooterOffset - entry.nXrefOffset);
+    qint64 trailerAt = section.indexOf("trailer");
+    if (trailerAt < 0) return parts;
+    qint64 offset = entry.nXrefOffset + trailerAt + 7;
+    int depth = 0;
+    while (offset < entry.nFooterOffset && isPdfWhitespaceByte(read_uint8(offset))) ++offset;
+    for (int j = 0; j < 512 && offset < entry.nFooterOffset; ++j) {
+        OS_STRING token = _readPDFStringPart(offset, pPdStruct);
+        if (token.nSize <= 0 || token.sString.isEmpty()) break;
+        offset += token.nSize;
+        parts.append(token.sString);
+        if (token.sString == QLatin1String("<<")) ++depth;
+        else if (token.sString == QLatin1String(">>") && --depth == 0) break;
+    }
+    return parts;
+}
+
 qint64 XPDF::findTrailerEncryptId(PDSTRUCT *pPdStruct)
 {
-    // Trailer: << ... /Encrypt N G R ... >>. Raw-scan for the LAST (newest, highest-offset) occurrence and return
-    // its object id N. This is the authoritative pointer to the encryption dictionary, robust to incremental
-    // updates that leave stale /Encrypt object bodies elsewhere in the file.
-    const qint64 nFileSize = getSize();
-    qint64 nFrom = 0;
-    qint64 nResult = -1;
-
-    while (nFrom < nFileSize) {
-        const qint64 nPos = find_ansiString(nFrom, nFileSize - nFrom, "/Encrypt", pPdStruct);
-        if (nPos == -1) {
-            break;
-        }
-
-        const qint64 nChunk = qMin<qint64>(64, nFileSize - nPos);
-        const QByteArray baChunk = read_array(nPos, nChunk);
-        const qint32 nChunkSize = baChunk.size();
-
-        // Boundary: "/Encrypt" must be followed by whitespace (an indirect reference "N G R").
-        bool bBoundary = (nChunkSize <= 8);
-        if (!bBoundary) {
-            const char c = baChunk.at(8);
-            bBoundary = (c == ' ') || (c == '\t') || (c == '\r') || (c == '\n');
-        }
-
-        if (bBoundary && (nChunkSize > 8)) {
-            qint32 i = 8;
-            while ((i < nChunkSize) && ((baChunk.at(i) == ' ') || (baChunk.at(i) == '\t') || (baChunk.at(i) == '\r') || (baChunk.at(i) == '\n'))) {
-                ++i;
-            }
-            qint64 nId = 0;
-            bool bDigit = false;
-            while ((i < nChunkSize) && (baChunk.at(i) >= '0') && (baChunk.at(i) <= '9')) {
-                nId = (nId * 10) + (baChunk.at(i) - '0');
-                ++i;
-                bDigit = true;
-            }
-            while ((i < nChunkSize) && ((baChunk.at(i) == ' ') || (baChunk.at(i) == '\t') || (baChunk.at(i) == '\r') || (baChunk.at(i) == '\n'))) {
-                ++i;
-            }
-            while ((i < nChunkSize) && (baChunk.at(i) >= '0') && (baChunk.at(i) <= '9')) {  // generation
-                ++i;
-            }
-            while ((i < nChunkSize) && ((baChunk.at(i) == ' ') || (baChunk.at(i) == '\t') || (baChunk.at(i) == '\r') || (baChunk.at(i) == '\n'))) {
-                ++i;
-            }
-            if (bDigit && (nId > 0) && (i < nChunkSize) && (baChunk.at(i) == 'R')) {
-                nResult = nId;  // keep the last (newest) trailer's /Encrypt id
-            }
-        }
-
-        nFrom = nPos + 8;
+    scanStructure(pPdStruct);
+    for (qint32 i = m_listStartHrefs.size() - 1; i >= 0; --i) {
+        const QList<QString> parts = getTrailerParts(m_listStartHrefs.at(i), pPdStruct);
+        const int at = trailerKeyIndex(parts, QLatin1String("/Encrypt"));
+        if (at < 0) continue;
+        if (at + 1 >= parts.size() || !_isIndirectRef(parts.at(at + 1))) return -1;
+        bool ok = false;
+        const qint64 id = parts.at(at + 1).simplified().section(QLatin1Char(' '), 0, 0).toLongLong(&ok);
+        return ok && id > 0 ? id : -1;
     }
-
-    return nResult;
+    return -1;
 }
 
 qint32 XPDF::findEncryptObjectIndex(QList<XPART> *pListObjects, PDSTRUCT *pPdStruct)
@@ -3219,6 +3204,7 @@ qint32 XPDF::findEncryptObjectIndex(QList<XPART> *pListObjects, PDSTRUCT *pPdStr
     const qint64 nEncryptId = findTrailerEncryptId(pPdStruct);
     const qint64 nAuthOffset = (nEncryptId > 0) ? resolveObjectOffset(static_cast<quint64>(nEncryptId), &m_mapObjIdOffset, -1, pPdStruct) : -1;
 
+    if (nEncryptId <= 0) return -1;
     qint32 nFallback = -1;
     const qint32 nCount = pListObjects->count();
 
@@ -3246,7 +3232,8 @@ qint32 XPDF::findEncryptObjectIndex(QList<XPART> *pListObjects, PDSTRUCT *pPdStr
         }
     }
 
-    return nFallback;
+    Q_UNUSED(nFallback);
+    return -1;
 }
 
 bool XPDF::setupDecryption(const QByteArray &baPassword, PDSTRUCT *pPdStruct)
@@ -3420,6 +3407,364 @@ QString decodePdfTextBytes(const QByteArray &baData)
     return QString::fromLatin1(baData);
 }
 }  // namespace
+
+namespace {
+QString decodeDocumentInfoBytes(const QByteArray &raw)
+{
+    static const quint16 docEncoding[256] = {0x0000,0x0001,0x0002,0x0003,0x0004,0x0005,0x0006,0x0007,0x0008,0x0009,0x000a,0x000b,0x000c,0x000d,0x000e,0x000f,0x0010,0x0011,0x0012,0x0013,0x0014,0x0015,0x0000,0x0017,0x02d8,0x02c7,0x02c6,0x02d9,0x02dd,0x02db,0x02da,0x02dc,0x0020,0x0021,0x0022,0x0023,0x0024,0x0025,0x0026,0x0027,0x0028,0x0029,0x002a,0x002b,0x002c,0x002d,0x002e,0x002f,0x0030,0x0031,0x0032,0x0033,0x0034,0x0035,0x0036,0x0037,0x0038,0x0039,0x003a,0x003b,0x003c,0x003d,0x003e,0x003f,0x0040,0x0041,0x0042,0x0043,0x0044,0x0045,0x0046,0x0047,0x0048,0x0049,0x004a,0x004b,0x004c,0x004d,0x004e,0x004f,0x0050,0x0051,0x0052,0x0053,0x0054,0x0055,0x0056,0x0057,0x0058,0x0059,0x005a,0x005b,0x005c,0x005d,0x005e,0x005f,0x0060,0x0061,0x0062,0x0063,0x0064,0x0065,0x0066,0x0067,0x0068,0x0069,0x006a,0x006b,0x006c,0x006d,0x006e,0x006f,0x0070,0x0071,0x0072,0x0073,0x0074,0x0075,0x0076,0x0077,0x0078,0x0079,0x007a,0x007b,0x007c,0x007d,0x007e,0x0000,0x2022,0x2020,0x2021,0x2026,0x2014,0x2013,0x0192,0x2044,0x2039,0x203a,0x2212,0x2030,0x201e,0x201c,0x201d,0x2018,0x2019,0x201a,0x2122,0xfb01,0xfb02,0x0141,0x0152,0x0160,0x0178,0x017d,0x0131,0x0142,0x0153,0x0161,0x017e,0x0000,0x20ac,0x00a1,0x00a2,0x00a3,0x00a4,0x00a5,0x00a6,0x00a7,0x00a8,0x00a9,0x00aa,0x00ab,0x00ac,0x0000,0x00ae,0x00af,0x00b0,0x00b1,0x00b2,0x00b3,0x00b4,0x00b5,0x00b6,0x00b7,0x00b8,0x00b9,0x00ba,0x00bb,0x00bc,0x00bd,0x00be,0x00bf,0x00c0,0x00c1,0x00c2,0x00c3,0x00c4,0x00c5,0x00c6,0x00c7,0x00c8,0x00c9,0x00ca,0x00cb,0x00cc,0x00cd,0x00ce,0x00cf,0x00d0,0x00d1,0x00d2,0x00d3,0x00d4,0x00d5,0x00d6,0x00d7,0x00d8,0x00d9,0x00da,0x00db,0x00dc,0x00dd,0x00de,0x00df,0x00e0,0x00e1,0x00e2,0x00e3,0x00e4,0x00e5,0x00e6,0x00e7,0x00e8,0x00e9,0x00ea,0x00eb,0x00ec,0x00ed,0x00ee,0x00ef,0x00f0,0x00f1,0x00f2,0x00f3,0x00f4,0x00f5,0x00f6,0x00f7,0x00f8,0x00f9,0x00fa,0x00fb,0x00fc,0x00fd,0x00fe,0x00ff};
+    if (raw.size() > 65536) return {};
+    if (raw.startsWith("\xFE\xFF") || raw.startsWith("\xFF\xFE")) {
+        if ((raw.size() - 2) & 1) return {};
+        bool little = static_cast<quint8>(raw[0]) == 0xff;
+        QString value;
+        for (int i = 2; i < raw.size(); i += 2) {
+            quint16 u = little ? (quint8(raw[i]) | (quint16(quint8(raw[i+1])) << 8)) : ((quint16(quint8(raw[i])) << 8) | quint8(raw[i+1]));
+            if (!u) return {};
+            if (u >= 0xd800 && u <= 0xdbff) {
+                if (i + 3 >= raw.size()) return {};
+                quint16 lo = little ? (quint8(raw[i+2]) | (quint16(quint8(raw[i+3])) << 8)) : ((quint16(quint8(raw[i+2])) << 8) | quint8(raw[i+3]));
+                if (lo < 0xdc00 || lo > 0xdfff) return {};
+                value.append(QChar(u)); value.append(QChar(lo)); i += 2;
+            } else if (u >= 0xdc00 && u <= 0xdfff) return {};
+            else value.append(QChar(u));
+        }
+        return value;
+    }
+    if (raw.startsWith("\xEF\xBB\xBF")) {
+        const QByteArray bytes = raw.mid(3);
+        QString value = QString::fromUtf8(bytes.constData(), bytes.size());
+        if (value.toUtf8() != bytes || value.contains(QChar(0))) return {};
+        return value;
+    }
+    QString value;
+    for (char c : raw) { quint16 u = docEncoding[quint8(c)]; if (!u) return {}; value.append(QChar(u)); }
+    return value;
+}
+QString decodeDocumentInfoToken(const QByteArray &token)
+{
+    if (token.isEmpty()) return {};
+    if (token.at(0) == '<') {
+        QByteArray hex;
+        bool closed = false;
+        for (int i = 1; i < token.size(); ++i) {
+            const char c = token.at(i);
+            if (c == '>') { closed = true; break; }
+            if (isPdfWhitespaceByte(quint8(c))) continue;
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return {};
+            hex.append(c);
+        }
+        if (!closed) return {};
+        if (hex.size() & 1) hex.append('0');
+        return decodeDocumentInfoBytes(QByteArray::fromHex(hex));
+    }
+    if (token.at(0) != '(') return {};
+    return decodeDocumentInfoBytes(parsePdfStringExact(token, 0));
+}
+}
+
+QString XPDF::getDocumentInfoPrimary(const QString &key, PDSTRUCT *pPdStruct)
+{
+    static const QStringList keys = {QStringLiteral("Title"), QStringLiteral("Author"), QStringLiteral("Subject"), QStringLiteral("Keywords"),
+                                     QStringLiteral("Creator"), QStringLiteral("Producer"), QStringLiteral("CreationDate"), QStringLiteral("ModDate")};
+    const bool rootQuery = key == QLatin1String("@XmpRoot");
+    const bool offsetQuery = key.startsWith(QLatin1String("@XmpOffset:"));
+    if (!keys.contains(key) && !rootQuery && !offsetQuery) return QString();
+    scanStructure(pPdStruct);
+    if (m_listStartHrefs.isEmpty()) return QString();
+    QList<QString> trailer;
+    QList<STARTHREF> chain;
+    QSet<qint64> visited;
+    STARTHREF current = m_listStartHrefs.last();
+    for (int i = 0; i < 128; ++i) {
+        if (visited.contains(current.nXrefOffset)) return QString();
+        visited.insert(current.nXrefOffset);
+        chain.append(current);
+        const QList<QString> parts = getTrailerParts(current, pPdStruct);
+        if (parts.isEmpty()) return QString();
+        if (trailerKeyIndex(parts, QLatin1String("/Encrypt")) >= 0) return QString();
+        if (trailer.isEmpty() && trailerKeyIndex(parts, rootQuery || offsetQuery ? QLatin1String("/Root") : QLatin1String("/Info")) >= 0) trailer = parts;
+        int prevAt = trailerKeyIndex(parts, QLatin1String("/Prev"));
+        if (prevAt < 0) break;
+        if (prevAt + 1 >= parts.size()) return QString();
+        bool ok = false;
+        qint64 prev = parts.at(prevAt + 1).toLongLong(&ok);
+        if (!ok || prev < 0 || prev >= getSize()) return QString();
+        bool found = false;
+        for (const STARTHREF &entry : m_listStartHrefs) if (entry.nXrefOffset == prev) { current = entry; found = true; break; }
+        if (!found) {
+            OS_STRING head = _readPDFString(prev, 40, pPdStruct);
+            qint64 footer = find_ansiString(prev, getSize() - prev, "startxref", pPdStruct);
+            if (footer < 0 || (!_isXref(head.sString) && !_isObject(head.sString))) return QString();
+            current = STARTHREF(); current.nXrefOffset = prev; current.nFooterOffset = footer;
+            current.bIsXref = _isXref(head.sString); current.bIsObject = _isObject(head.sString);
+        }
+        if (i == 127) return QString();
+    }
+    if (trailer.isEmpty()) return QString();
+    int idx = trailerKeyIndex(trailer, rootQuery || offsetQuery ? QLatin1String("/Root") : QLatin1String("/Info"));
+    if (idx < 0 || idx + 1 >= trailer.size()) return QString();
+    const QString ref = offsetQuery ? key.mid(11) : trailer.at(idx + 1);
+    if (!_isIndirectRef(ref)) return QString();
+    bool okId = false, okGen = false;
+    const QStringList fields = ref.simplified().split(QLatin1Char(' '));
+    if (fields.size() != 3 || fields.at(2) != QLatin1String("R")) return QString();
+    const quint64 id = fields.at(0).toULongLong(&okId);
+    const quint32 gen = fields.at(1).toUInt(&okGen);
+    if (!okId || !okGen || !id) return QString();
+    QList<XPART> objects = getParts(512, pPdStruct);
+    // Resolve each object from newest to oldest /Prev section; explicit free
+    // entries stop the search and therefore cannot revive stale metadata.
+    auto resolveEntry = [&](quint64 target, qint64 *offset, QPair<quint64, quint64> *compressed) -> int {
+        for (const STARTHREF &entry : chain) {
+            if (entry.bIsObject) {
+                bool valid = false;
+                getObjectsFromXrefStream(entry.nXrefOffset, &valid, pPdStruct, 8 * 1024 * 1024);
+                if (!valid) return 3;
+                if (m_mapLatestDirect.contains(target)) {
+                    *offset = m_mapLatestDirect.value(target);
+                    return *offset < 0 ? 3 : 1;
+                }
+                if (m_mapLatestCompressed.contains(target)) { *compressed = m_mapLatestCompressed.value(target); return 2; }
+            } else if (entry.bIsXref) {
+                qint64 pos = entry.nXrefOffset;
+                OS_STRING xref = _readPDFString(pos, 20, pPdStruct);
+                if (!_isXref(xref.sString) || xref.nSize <= 0) return 3;
+                pos += xref.nSize;
+                for (int section = 0; section < 100000 && pos < entry.nFooterOffset; ++section) {
+                    OS_STRING line = _readPDFString(pos, 64, pPdStruct);
+                    if (line.nSize <= 0) return 3;
+                    pos += line.nSize;
+                    const QStringList words = line.sString.simplified().split(QLatin1Char(' '));
+                    if (words.size() != 2) break;
+                    bool okFirst = false, okCount = false;
+                    quint64 first = words.at(0).toULongLong(&okFirst), count = words.at(1).toULongLong(&okCount);
+                    if (!okFirst || !okCount || count > 1000000 || first > std::numeric_limits<quint64>::max() - count) return 3;
+                    for (quint64 j = 0; j < count; ++j) {
+                        OS_STRING row = _readPDFString(pos, 64, pPdStruct);
+                        if (row.nSize <= 0) return 3;
+                        pos += row.nSize;
+                        if (target != first + j) continue;
+                        const QStringList values = row.sString.simplified().split(QLatin1Char(' '));
+                        if (values.size() != 3 || values.at(2) == QLatin1String("f")) return 3;
+                        bool ok = false;
+                        const qint64 value = values.at(0).toLongLong(&ok);
+                        if (!ok || value <= 0 || value >= getSize() || values.at(2) != QLatin1String("n")) return 3;
+                        *offset = value;
+                        return 1;
+                    }
+                }
+            }
+        }
+        return 0;
+    };
+    qint64 authoritative = -1;
+    QPair<quint64, quint64> location;
+    const int kind = resolveEntry(id, &authoritative, &location);
+    if (kind == 0 || kind == 3 || (kind == 2 && gen != 0)) return QString();
+    if (offsetQuery) {
+        if (kind != 1) return QString();
+        XPART part = handleXpart(authoritative, id, 512, pPdStruct, false, &m_mapObjIdOffset);
+        return part.nID == id && part.nGen == gen ? QString::number(authoritative) : QString();
+    }
+    if (kind == 2) {
+        qint64 streamOffset = -1;
+        QPair<quint64, quint64> unused;
+        if (resolveEntry(location.first, &streamOffset, &unused) != 1) return QString();
+        XPART streamPart = handleXpart(streamOffset, location.first, 512, pPdStruct, true, &m_mapObjIdOffset);
+        if (streamPart.nID != location.first || streamPart.nGen != 0 || !streamPart.listParts.contains(QLatin1String("/ObjStm")) || streamPart.listStreams.size() != 1) return QString();
+        const qint64 count = getFirstStringValueByKey(&streamPart.listParts, QLatin1String("/N"), pPdStruct).var.toLongLong();
+        const qint64 first = getFirstStringValueByKey(&streamPart.listParts, QLatin1String("/First"), pPdStruct).var.toLongLong();
+        const STREAM &stream = streamPart.listStreams.first();
+        const qint64 limit = 8 * 1024 * 1024;
+        if (count <= 0 || count > 100000 || location.second >= quint64(count) || first < 0 || first > limit || stream.nOffset < 0 ||
+            stream.nSize <= 0 || stream.nSize > limit || stream.nOffset > getSize() - stream.nSize) return QString();
+        const QByteArray packed = read_array(stream.nOffset, stream.nSize);
+        QStringList filters = _resolveFilterList(&streamPart.listParts, QLatin1String("/Filter"), pPdStruct);
+        QByteArray decoded;
+        if (filters.isEmpty()) decoded = packed;
+        else if (filters.size() == 1 && (filters.first() == QLatin1String("/FlateDecode") || filters.first() == QLatin1String("/Fl"))) {
+            if (!decompressPdfChain(packed, filters, &decoded, pPdStruct, limit)) return QString();
+        } else return QString();
+        if (decoded.size() > limit || first > decoded.size()) return QString();
+        const QList<QByteArray> header = decoded.left(int(first)).simplified().split(' ');
+        if (header.size() != count * 2) return QString();
+        bool okObject = false, okOffset = false;
+        const quint64 objectId = header.at(int(location.second * 2)).toULongLong(&okObject);
+        const qint64 objectOffset = header.at(int(location.second * 2 + 1)).toLongLong(&okOffset);
+        if (!okObject || !okOffset || objectId != id || objectOffset < 0 || objectOffset >= decoded.size() - first) return QString();
+        qint64 objectEnd = decoded.size();
+        if (location.second + 1 < quint64(count)) {
+            bool okNext = false;
+            const qint64 next = header.at(int(location.second * 2 + 3)).toLongLong(&okNext);
+            if (!okNext || next <= objectOffset || next > decoded.size() - first) return QString();
+            objectEnd = first + next;
+        }
+        QBuffer buffer(&decoded);
+        if (!buffer.open(QIODevice::ReadOnly)) return QString();
+        XPDF inner(&buffer);
+        qint64 pos = first + objectOffset;
+        int depth = 0, arrays = 0;
+        QString catalogRef; bool catalogType = false;
+        const QString pdfKey = rootQuery ? QStringLiteral("/Metadata") : QLatin1Char('/') + key;
+        for (int j = 0; j < 512 && pos < objectEnd; ++j) {
+            while (pos < objectEnd && isPdfWhitespaceByte(quint8(decoded.at(int(pos))))) ++pos;
+            if (pos >= objectEnd) return QString();
+            OS_STRING token = inner._readPDFStringPart(pos, pPdStruct);
+            if (token.nSize <= 0 || token.nSize > objectEnd - pos || token.sString.isEmpty()) return QString();
+            pos += token.nSize;
+            if (token.sString == QLatin1String("<<")) { ++depth; continue; }
+            if (token.sString == QLatin1String(">>")) { if (--depth == 0) break; continue; }
+            if (token.sString == QLatin1String("[")) { ++arrays; continue; }
+            if (token.sString == QLatin1String("]")) { --arrays; continue; }
+            if (depth != 1 || arrays != 0) continue;
+            if (rootQuery && token.sString == QLatin1String("/Type")) {
+                OS_STRING value = inner._readPDFStringPart(pos, pPdStruct);
+                catalogType = value.sString == QLatin1String("/Catalog");
+            }
+            if (token.sString != pdfKey) continue;
+            OS_STRING value = inner._readPDFStringPart(pos, pPdStruct);
+            if (rootQuery) { if (_isIndirectRef(value.sString)) catalogRef = value.sString; continue; }
+            if (value.nSize <= 0 || value.nSize > 65536 || value.nSize > objectEnd - pos || (!_isString(value.sString) && !_isHex(value.sString))) return QString();
+            return decodeDocumentInfoToken(decoded.mid(int(pos), int(value.nSize)));
+        }
+        return rootQuery && catalogType ? catalogRef : QString();
+    }
+    {
+        if (authoritative < 0) return QString();
+        const XPART part = handleXpart(authoritative, id, 512, pPdStruct, false, &m_mapObjIdOffset);
+        if (part.nID != id || part.nGen != gen) return QString();
+        const QString pdfKey = rootQuery ? QStringLiteral("/Metadata") : QLatin1Char('/') + key;
+        qint64 pos = part.nOffset;
+        OS_STRING header = _readPDFStringPart_title(pos, 20, pPdStruct);
+        if (header.nSize <= 0 || !_isObject(header.sString)) return QString();
+        pos += header.nSize;
+        int depth = 0, arrays = 0;
+        QString catalogRef; bool catalogType = false;
+        for (int j = 0; j < 512 && pos < getSize(); ++j) {
+            OS_STRING token = _readPDFStringPart(pos, pPdStruct);
+            if (token.nSize <= 0 || token.sString.isEmpty()) return QString();
+            pos += token.nSize;
+            if (token.sString == QLatin1String("<<")) { ++depth; continue; }
+            if (token.sString == QLatin1String(">>")) { if (--depth == 0) break; continue; }
+            if (token.sString == QLatin1String("[")) { ++arrays; continue; }
+            if (token.sString == QLatin1String("]")) { --arrays; continue; }
+            if (depth != 1 || arrays != 0) continue;
+            if (rootQuery && token.sString == QLatin1String("/Type")) {
+                OS_STRING value = _readPDFStringPart(pos, pPdStruct);
+                catalogType = value.sString == QLatin1String("/Catalog");
+            }
+            if (token.sString != pdfKey) continue;
+            const qint64 valuePos = pos;
+            OS_STRING value = _readPDFStringPart(pos, pPdStruct);
+            if (rootQuery) { if (_isIndirectRef(value.sString)) catalogRef = value.sString; continue; }
+            if (value.nSize <= 0 || value.nSize > 65536 || (!_isString(value.sString) && !_isHex(value.sString))) return QString();
+            const QByteArray original = read_array(valuePos, value.nSize);
+            return decodeDocumentInfoToken(original);
+        }
+        if (rootQuery && catalogType) return catalogRef;
+    }
+    return QString();
+}
+
+QMap<QString, QString> XPDF::getXmpDocumentInfo(PDSTRUCT *pPdStruct)
+{
+    QMap<QString, QString> result;
+    const QString ref = getDocumentInfoPrimary(QStringLiteral("@XmpRoot"), pPdStruct);
+    const QStringList fields = ref.simplified().split(QLatin1Char(' '));
+    if (fields.size() != 3 || fields.at(2) != QLatin1String("R")) return result;
+    bool okId = false, okGen = false, okOffset = false;
+    const quint64 id = fields.at(0).toULongLong(&okId);
+    const quint32 gen = fields.at(1).toUInt(&okGen);
+    const qint64 offset = getDocumentInfoPrimary(QStringLiteral("@XmpOffset:") + ref, pPdStruct).toLongLong(&okOffset);
+    if (!okId || !okGen || !okOffset || !id || offset < 0) return result;
+    XPART part = handleXpart(offset, id, 512, pPdStruct, true, &m_mapObjIdOffset);
+    const int typePos = trailerKeyIndex(part.listParts, QStringLiteral("/Type"));
+    const int subtypePos = trailerKeyIndex(part.listParts, QStringLiteral("/Subtype"));
+    if (part.nID != id || part.nGen != gen || part.listStreams.size() != 1 || typePos < 0 || subtypePos < 0 ||
+        typePos + 1 >= part.listParts.size() || subtypePos + 1 >= part.listParts.size() ||
+        part.listParts.at(typePos + 1) != QLatin1String("/Metadata") || part.listParts.at(subtypePos + 1) != QLatin1String("/XML")) return result;
+    const STREAM &stream = part.listStreams.first();
+    const qint64 limit = 4 * 1024 * 1024;
+    if (stream.nOffset < 0 || stream.nSize <= 0 || stream.nSize > limit || stream.nOffset > getSize() - stream.nSize) return result;
+    const QByteArray raw = read_array(stream.nOffset, stream.nSize);
+    QStringList filters = _resolveFilterList(&part.listParts, QStringLiteral("/Filter"), pPdStruct);
+    QByteArray xml;
+    if (filters.isEmpty()) xml = raw;
+    else {
+        for (const QString &filter : filters) if (pdfFilterToHandleMethod(filter) == HANDLE_METHOD_STORE) return result;
+        if (!decompressPdfChain(raw, filters, &xml, pPdStruct, limit)) return result;
+    }
+    if (xml.size() > limit) return result;
+    const QString dc = QStringLiteral("http://purl.org/dc/elements/1.1/");
+    const QString pdf = QStringLiteral("http://ns.adobe.com/pdf/1.3/");
+    const QString xmp = QStringLiteral("http://ns.adobe.com/xap/1.0/");
+    auto property = [&](const auto &ns, const auto &name) -> QString {
+        if (ns == dc) {
+            if (name == QLatin1String("title")) return QStringLiteral("Title");
+            if (name == QLatin1String("creator")) return QStringLiteral("Author");
+            if (name == QLatin1String("description")) return QStringLiteral("Subject");
+        } else if (ns == pdf) {
+            if (name == QLatin1String("Keywords")) return QStringLiteral("Keywords");
+            if (name == QLatin1String("Producer")) return QStringLiteral("Producer");
+        } else if (ns == xmp) {
+            if (name == QLatin1String("CreatorTool")) return QStringLiteral("Creator");
+            if (name == QLatin1String("CreateDate")) return QStringLiteral("CreationDate");
+            if (name == QLatin1String("ModifyDate")) return QStringLiteral("ModDate");
+        }
+        return QString();
+    };
+    QXmlStreamReader reader(xml);
+    int depth = 0, propDepth = -1, nodes = 0;
+    QString active, content;
+    bool inLi = false, liDefault = false, selectedDefault = false;
+    QString liText;
+    while (!reader.atEnd() && ++nodes <= 100000 && XBinary::isPdStructNotCanceled(pPdStruct)) {
+        reader.readNext();
+        if (reader.isDTD() || reader.isEntityReference()) return {};
+        if (reader.isStartElement()) {
+            if (++depth > 64) return {};
+            const QString field = property(reader.namespaceUri(), reader.name());
+            if (!field.isEmpty() && active.isEmpty()) { active = field; propDepth = depth; content.clear(); selectedDefault = false; }
+            for (const QXmlStreamAttribute &attribute : reader.attributes()) {
+                const QString fieldAttr = property(attribute.namespaceUri(), attribute.name());
+                if (!fieldAttr.isEmpty() && !result.contains(fieldAttr) && attribute.value().size() <= 65536) result.insert(fieldAttr, attribute.value().toString());
+            }
+            if (!active.isEmpty() && reader.name() == QLatin1String("li") && reader.namespaceUri() == QLatin1String("http://www.w3.org/1999/02/22-rdf-syntax-ns#")) {
+                const QString lang = reader.attributes().value(QLatin1String("http://www.w3.org/XML/1998/namespace"), QLatin1String("lang")).toString();
+                inLi = true; liText.clear(); liDefault = lang == QLatin1String("x-default");
+            }
+        } else if (reader.isCharacters() && !active.isEmpty()) {
+            if (inLi) { if (liText.size() + reader.text().size() > 65536) return {}; liText += reader.text().toString(); }
+            else if (depth == propDepth) { if (content.size() + reader.text().size() > 65536) return {}; content += reader.text().toString(); }
+        } else if (reader.isEndElement()) {
+            if (inLi && reader.name() == QLatin1String("li") && reader.namespaceUri() == QLatin1String("http://www.w3.org/1999/02/22-rdf-syntax-ns#")) {
+                const QString value = liText.trimmed();
+                if (!value.isEmpty() && (liDefault || (content.trimmed().isEmpty() && !selectedDefault))) content = value;
+                if (liDefault && !value.isEmpty()) selectedDefault = true;
+                inLi = false; liText.clear();
+            }
+            if (depth == propDepth && !active.isEmpty()) {
+                const QString value = content.trimmed();
+                if (!value.isEmpty() && !result.contains(active)) result.insert(active, value);
+                active.clear(); content.clear(); propDepth = -1;
+            }
+            if (--depth < 0) return {};
+        }
+    }
+    if (reader.hasError() || !reader.atEnd() || depth != 0) return {};
+    return result;
+}
+
+QString XPDF::getDocumentInfo(const QString &key, PDSTRUCT *pPdStruct)
+{
+    const QString value = getDocumentInfoPrimary(key, pPdStruct);
+    if (!value.isEmpty()) return value;
+    if (!m_bXmpInfoScanned) {
+        m_xmpInfo = getXmpDocumentInfo(pPdStruct);
+        m_bXmpInfoScanned = XBinary::isPdStructNotCanceled(pPdStruct);
+    }
+    return m_xmpInfo.value(key);
+}
 
 QString XPDF::getDecryptedMetaInfoString(QList<XPART> *pListObjects, PDSTRUCT *pPdStruct)
 {
