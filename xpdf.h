@@ -217,6 +217,7 @@ private:
 private:
     INTERNAL_INFO m_internalInfo;
 
+    quint64 m_nDocumentInfoGeneration = 0;
     bool m_bXmpInfoScanned = false;
     QMap<QString, QString> m_xmpInfo;
     bool m_bStructScanned;

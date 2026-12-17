@@ -541,6 +541,7 @@ quint64 readBEValue(const quint8 *pData, qint64 nPos, qint32 nWidth)
 
 XPDF::XPDF(QIODevice *pDevice) : XBinary(pDevice)
 {
+    m_nDocumentInfoGeneration = getDeviceGeneration();
     m_bStructScanned = false;
     m_nHeaderOffset = -2;  // -2: not computed, -1: no header, >=0: header offset
     m_bDecryptChecked = false;
@@ -3714,7 +3715,7 @@ QMap<QString, QString> XPDF::getXmpDocumentInfo(PDSTRUCT *pPdStruct)
         return QString();
     };
     QXmlStreamReader reader(xml);
-    int depth = 0, propDepth = -1, nodes = 0;
+    int depth = 0, propDepth = -1, nodes = 0, rdfDepth = -1, descriptionDepth = -1;
     QString active, content;
     bool inLi = false, liDefault = false, selectedDefault = false;
     QString liText;
@@ -3723,9 +3724,13 @@ QMap<QString, QString> XPDF::getXmpDocumentInfo(PDSTRUCT *pPdStruct)
         if (reader.isDTD() || reader.isEntityReference()) return {};
         if (reader.isStartElement()) {
             if (++depth > 64) return {};
-            const QString field = property(reader.namespaceUri(), reader.name());
+            const bool rdfNamespace = reader.namespaceUri() == QLatin1String("http://www.w3.org/1999/02/22-rdf-syntax-ns#");
+            if (rdfNamespace && reader.name() == QLatin1String("RDF") && rdfDepth < 0) rdfDepth = depth;
+            if (rdfNamespace && reader.name() == QLatin1String("Description") && rdfDepth > 0 && descriptionDepth < 0) descriptionDepth = depth;
+            const QString field = descriptionDepth > 0 ? property(reader.namespaceUri(), reader.name()) : QString();
             if (!field.isEmpty() && active.isEmpty()) { active = field; propDepth = depth; content.clear(); selectedDefault = false; }
             for (const QXmlStreamAttribute &attribute : reader.attributes()) {
+                if (descriptionDepth < 0) continue;
                 const QString fieldAttr = property(attribute.namespaceUri(), attribute.name());
                 if (!fieldAttr.isEmpty() && !result.contains(fieldAttr) && attribute.value().size() <= 65536) result.insert(fieldAttr, attribute.value().toString());
             }
@@ -3748,6 +3753,8 @@ QMap<QString, QString> XPDF::getXmpDocumentInfo(PDSTRUCT *pPdStruct)
                 if (!value.isEmpty() && !result.contains(active)) result.insert(active, value);
                 active.clear(); content.clear(); propDepth = -1;
             }
+            if (depth == descriptionDepth) descriptionDepth = -1;
+            if (depth == rdfDepth) rdfDepth = -1;
             if (--depth < 0) return {};
         }
     }
@@ -3757,6 +3764,15 @@ QMap<QString, QString> XPDF::getXmpDocumentInfo(PDSTRUCT *pPdStruct)
 
 QString XPDF::getDocumentInfo(const QString &key, PDSTRUCT *pPdStruct)
 {
+    if (m_nDocumentInfoGeneration != getDeviceGeneration()) {
+        m_nDocumentInfoGeneration = getDeviceGeneration();
+        m_bXmpInfoScanned = false; m_xmpInfo.clear();
+        m_bStructScanned = false; m_nHeaderOffset = -2;
+        m_listStartHrefs.clear(); m_listObjectsCache.clear(); m_mapObjIdOffset.clear();
+        m_mapLatestCompressed.clear(); m_mapLatestDirect.clear();
+        m_bDecryptChecked = false; m_bDecryptReady = false; m_bDecryptOwner = false;
+        m_baDecryptPassword.clear(); m_baFileKey.clear(); m_security = XPDFCrypt::SECURITY();
+    }
     const QString value = getDocumentInfoPrimary(key, pPdStruct);
     if (!value.isEmpty()) return value;
     if (!m_bXmpInfoScanned) {
