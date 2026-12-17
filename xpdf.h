@@ -257,6 +257,7 @@ private:
     QMap<quint64, qint64> m_mapObjIdOffset;
     QMap<quint64, QPair<quint64, quint64>> m_mapLatestCompressed;
     QMap<quint64, qint64> m_mapLatestDirect;
+    QMap<quint64, quint64> m_mapLatestDirectGeneration;
 
     bool m_bDecryptChecked;
     bool m_bDecryptReady;
