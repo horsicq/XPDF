@@ -3750,7 +3750,11 @@ QMap<QString, QString> XPDF::getXmpDocumentInfo(PDSTRUCT *pPdStruct)
     const QString dc = QStringLiteral("http://purl.org/dc/elements/1.1/");
     const QString pdf = QStringLiteral("http://ns.adobe.com/pdf/1.3/");
     const QString xmp = QStringLiteral("http://ns.adobe.com/xap/1.0/");
-    auto property = [&](const auto &ns, const auto &name) -> QString {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    auto property = [&](const QStringView &ns, const QStringView &name) -> QString {
+#else
+    auto property = [&](const QStringRef &ns, const QStringRef &name) -> QString {
+#endif
         if (ns == dc) {
             if (name == QLatin1String("title")) return QStringLiteral("Title");
             if (name == QLatin1String("creator")) return QStringLiteral("Author");
