@@ -25,6 +25,8 @@
 #include "xpdf_def.h"
 #include "xarchive.h"
 #include "xpdfcrypt.h"
+#include <QDateTime>
+#include <QSet>
 
 class XPDF : public XBinary {
     Q_OBJECT
@@ -198,6 +200,8 @@ private:
 
     // Populate the per-instance structural cache (header offset, startxrefs, object list, id->offset index).
     void scanStructure(PDSTRUCT *pPdStruct, qint64 nDecodeOutputLimit = -1);
+    void refreshDeviceCaches();
+    bool cacheSafeStructure() const;
     qint64 findStartxrefAndRTSN(qint64 offset, PDSTRUCT *pd);
     void resetRTSNCache();
     QList<FPART> getFilePartsWithDecodeLimit(quint32 nFileParts, qint32 nLimit, qint64 nDecodeOutputLimit, PDSTRUCT *pPdStruct);
@@ -223,11 +227,30 @@ private:
     quint64 m_rtsnGeneration = 0;
     qint64 m_rtsnCovered = 0;
     bool m_rtsnFound = false;
+    quint64 m_partsGeneration = 0;
+    qint64 m_partsFileSize = -1;
+    QDateTime m_partsModified;
+    QString m_partsFileName;
+    QMap<qint32, QList<XPART>> m_partsCache;
+    QMap<qint32, qint64> m_partsCacheCosts;
+    qint64 m_partsCacheBytes = 0;
 
     quint64 m_nDocumentInfoGeneration = 0;
+    qint64 m_documentCacheFileSize = -1;
+    QDateTime m_documentCacheModified;
+    QString m_documentCacheFileName;
+    quint64 m_encryptionCacheGeneration = 0;
+    bool m_encryptionCacheValid = false;
+    QString m_encryptionCache;
+    qint64 m_encryptionCacheSize = -1;
+    QDateTime m_encryptionCacheModified;
+    QString m_encryptionCacheFileName;
     bool m_bXmpInfoScanned = false;
     QMap<QString, QString> m_xmpInfo;
+    QMap<QString, QString> m_documentInfoPositive;
+    QSet<QString> m_documentInfoPrimaryAbsent;
     bool m_bStructScanned;
+    bool m_structureReadComplete = false;
     qint64 m_nHeaderOffset;
     QList<STARTHREF> m_listStartHrefs;
     QList<OBJECT> m_listObjectsCache;

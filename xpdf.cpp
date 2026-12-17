@@ -21,6 +21,8 @@
 #include "xpdf.h"
 #include "xdecompress.h"
 #include <QBuffer>
+#include <QFileDevice>
+#include <QFileInfo>
 #include <QPointer>
 #include <QXmlStreamReader>
 #include <QRegularExpression>
@@ -542,6 +544,7 @@ quint64 readBEValue(const quint8 *pData, qint64 nPos, qint32 nWidth)
 
 XPDF::XPDF(QIODevice *pDevice) : XBinary(pDevice)
 {
+    setReadFailureTracking(true);
     m_nDocumentInfoGeneration = getDeviceGeneration();
     m_bStructScanned = false;
     m_nHeaderOffset = -2;  // -2: not computed, -1: no header, >=0: header offset
@@ -866,16 +869,39 @@ QList<XPDF::OBJECT> XPDF::getObjectsFromStartxref(const STARTHREF *pStartxref, P
     return listResult;
 }
 
+void XPDF::refreshDeviceCaches()
+{
+    QFileDevice *file = qobject_cast<QFileDevice *>(getDevice());
+    const QFileInfo info(file ? file->fileName() : QString());
+    const qint64 size = file ? file->size() : -1;
+    const QDateTime modified = info.lastModified();
+    const QString name = file ? file->fileName() : QString();
+    if (m_nDocumentInfoGeneration == getDeviceGeneration() && m_documentCacheFileSize == size &&
+        m_documentCacheModified == modified && m_documentCacheFileName == name) return;
+    m_nDocumentInfoGeneration = getDeviceGeneration();
+    m_documentCacheFileSize = size; m_documentCacheModified = modified; m_documentCacheFileName = name;
+    m_bXmpInfoScanned = false; m_xmpInfo.clear(); m_documentInfoPositive.clear(); m_documentInfoPrimaryAbsent.clear();
+    m_bStructScanned = false; m_structureReadComplete = false; m_nHeaderOffset = -2;
+    m_listStartHrefs.clear(); m_listObjectsCache.clear(); m_mapObjIdOffset.clear();
+    m_mapLatestCompressed.clear(); m_mapLatestDirect.clear();
+    m_bDecryptChecked = false; m_bDecryptReady = false; m_bDecryptOwner = false;
+    m_baDecryptPassword.clear(); m_baFileKey.clear(); m_security = XPDFCrypt::SECURITY();
+}
+
 void XPDF::scanStructure(PDSTRUCT *pPdStruct, qint64 nDecodeOutputLimit)
 {
+    refreshDeviceCaches();
     if (m_bStructScanned) {
         return;
     }
+    m_mapLatestCompressed.clear();
+    m_mapLatestDirect.clear();
 
     PDSTRUCT pdStructEmpty = XBinary::createPdStruct();
     if (!pPdStruct) {
         pPdStruct = &pdStructEmpty;
     }
+    const quint64 readFailures = getReadFailureGeneration();
     const PDSTRUCTLIFETIME progressLifetime = retainPdStructLifetime(pPdStruct);
     if (!progressLifetime.isValid()) return;
     getHeaderOffset(pPdStruct);  // ensure the header offset is resolved and cached
@@ -953,7 +979,16 @@ void XPDF::scanStructure(PDSTRUCT *pPdStruct, qint64 nDecodeOutputLimit)
         }
     }
 
-    m_bStructScanned = true;
+    if (XBinary::isPdStructNotCanceled(pPdStruct)) {
+        m_structureReadComplete = getReadFailureGeneration() == readFailures;
+        m_bStructScanned = m_structureReadComplete;
+        if (!m_structureReadComplete) m_nHeaderOffset = -2;
+    } else {
+        m_structureReadComplete = false;
+        m_listStartHrefs.clear();
+        m_listObjectsCache.clear();
+        m_mapObjIdOffset.clear();
+    }
 }
 
 QList<XPDF::OBJECT> XPDF::getObjectsFromXrefStream(qint64 nXrefOffset, bool *pbIsXrefStream, PDSTRUCT *pPdStruct, qint64 nDecodeOutputLimit)
@@ -2630,12 +2665,33 @@ QList<XPDF::XPART> XPDF::getParts(qint32 nPartLimit, PDSTRUCT *pPdStruct)
         pPdStruct = &pdStructEmpty;
     }
     const PDSTRUCTLIFETIME progressLifetime = retainPdStructLifetime(pPdStruct);
+    QPointer<XPDF> guard(this);
     bool bProgressOwnerAlive = progressLifetime.isValid();
     if (!bProgressOwnerAlive) return listResult;
 
+    const quint64 generation = getDeviceGeneration();
+    const quint64 readFailures = getReadFailureGeneration();
+    if (m_partsGeneration != generation) {
+        m_partsGeneration = generation;
+        m_partsCache.clear();
+    }
+    QPointer<QIODevice> device(getDevice());
+    QFileDevice *file = qobject_cast<QFileDevice *>(device.data());
+    const qint64 size = device ? device->size() : -1;
+    const QFileInfo fileInfo(file ? file->fileName() : QString());
+    const QDateTime modified = fileInfo.lastModified();
+    const bool cacheable = file && fileInfo.isFile() && modified.isValid() && file->error() == QFileDevice::NoError && size >= 0 && pPdStruct->sErrorString.isEmpty();
+    if (m_partsFileSize != size || m_partsModified != modified) {
+        m_partsCache.clear();
+        m_partsFileSize = size;
+        m_partsModified = modified;
+    }
+    if (cacheable && XBinary::isPdStructNotCanceled(pPdStruct) && m_partsCache.contains(nPartLimit))
+        return m_partsCache.value(nPartLimit);
+
     scanStructure(pPdStruct);
     bProgressOwnerAlive = isPdStructLifetimeAlive(progressLifetime);
-    if (!bProgressOwnerAlive) return {};
+    if (!guard || !bProgressOwnerAlive) return {};
 
     const qint32 nNumberOfObjects = m_listObjectsCache.count();
 
@@ -2650,12 +2706,12 @@ QList<XPDF::XPART> XPDF::getParts(qint32 nPartLimit, PDSTRUCT *pPdStruct)
             // so skip the expensive per-stream /Length resolution entirely.
             XPART xpart = handleXpart(record.nOffset, record.nID, nPartLimit, pPdStruct, false, &m_mapObjIdOffset);
             bProgressOwnerAlive = isPdStructLifetimeAlive(progressLifetime);
-            if (!bProgressOwnerAlive) return {};
+            if (!guard || !bProgressOwnerAlive) return {};
 
             listResult.append(xpart);
 
             bProgressOwnerAlive = XBinary::setPdStructCurrentIncrementChecked(pPdStruct, _nFreeIndex, progressLifetime);
-            if (!bProgressOwnerAlive) return {};
+            if (!guard || !bProgressOwnerAlive) return {};
         }
 
         if (bProgressOwnerAlive) {
@@ -2663,6 +2719,22 @@ QList<XPDF::XPART> XPDF::getParts(qint32 nPartLimit, PDSTRUCT *pPdStruct)
         }
     }
 
+    if (guard && cacheable && m_bStructScanned && m_structureReadComplete && getReadFailureGeneration() == readFailures &&
+        device && getDevice() == device && getDeviceGeneration() == generation && device->size() == size &&
+        QFileInfo(file->fileName()).lastModified() == modified && file->error() == QFileDevice::NoError && pPdStruct->sErrorString.isEmpty() && XBinary::isPdStructNotCanceled(pPdStruct) &&
+        listResult.size() == nNumberOfObjects && m_partsCache.size() < 4) {
+        qint64 bytes = 0;
+        for (const XPART &part : listResult) {
+            bytes += 128;
+            if (bytes > 8 * 1024 * 1024) break;
+            for (const QString &token : part.listParts) {
+                bytes += token.size() * 2LL + 64;
+                if (bytes > 8 * 1024 * 1024) break;
+            }
+            if (bytes > 8 * 1024 * 1024) break;
+        }
+        if (bytes <= 8 * 1024 * 1024) m_partsCache.insert(nPartLimit, listResult);
+    }
     return listResult;
 }
 
@@ -3131,17 +3203,64 @@ QString XPDF::getEncryption(PDSTRUCT *pPdStruct)
     const PDSTRUCTLIFETIME progressLifetime = retainPdStructLifetime(pPdStruct);
     if (!progressLifetime.isValid()) return {};
 
-    QList<XPART> listObjects = getParts(256, pPdStruct);
-    if (!isPdStructLifetimeAlive(progressLifetime)) return {};
-    const QString result = getEncryptionInfoString(&listObjects, pPdStruct);
-    if (!isPdStructLifetimeAlive(progressLifetime)) return {};
-    if (!result.isEmpty()) return result;
-    for (qint32 i = m_listStartHrefs.size() - 1; i >= 0; --i) {
-        const QList<QString> parts = getTrailerParts(m_listStartHrefs.at(i), pPdStruct);
-        const int at = trailerKeyIndex(parts, QLatin1String("/Encrypt"));
-        if (at >= 0) return (at + 1 < parts.size() && parts.at(at + 1) != QLatin1String("null")) ? QStringLiteral("Unknown security handler") : QString();
+    const quint64 generation = getDeviceGeneration();
+    const quint64 readFailures = getReadFailureGeneration();
+    QPointer<XPDF> guard(this);
+    if (m_encryptionCacheGeneration != generation) {
+        m_encryptionCacheGeneration = generation;
+        m_encryptionCacheValid = false;
+        m_encryptionCache.clear();
     }
-    return {};
+    if (!isPdStructNotCanceled(pPdStruct)) return {};
+    QPointer<QIODevice> encryptionDevice(getDevice());
+    QFileDevice *encryptionFile = qobject_cast<QFileDevice *>(encryptionDevice.data());
+    const qint64 encryptionSize = encryptionDevice ? encryptionDevice->size() : -1;
+    const QFileInfo encryptionInfo(encryptionFile ? encryptionFile->fileName() : QString());
+    const QDateTime encryptionModified = encryptionInfo.lastModified();
+    const bool mayCache = encryptionFile && encryptionInfo.isFile() && encryptionModified.isValid() && encryptionSize >= 0 &&
+                          encryptionFile->error() == QFileDevice::NoError && getPdStructErrorString(pPdStruct).isEmpty();
+    if (m_encryptionCacheSize != encryptionSize || m_encryptionCacheModified != encryptionModified ||
+        m_encryptionCacheFileName != (encryptionFile ? encryptionFile->fileName() : QString())) m_encryptionCacheValid = false;
+    if (mayCache && m_encryptionCacheValid) return m_encryptionCache;
+    QList<XPART> listObjects = getParts(256, pPdStruct);
+    if (!guard || !isPdStructLifetimeAlive(progressLifetime)) return {};
+    QString result = getEncryptionInfoString(&listObjects, pPdStruct);
+    if (!guard || !isPdStructLifetimeAlive(progressLifetime)) return {};
+    bool completeNegative = m_structureReadComplete && m_partsCache.contains(256) && !m_listStartHrefs.isEmpty();
+    for (qint32 i = m_listStartHrefs.size() - 1; result.isEmpty() && i >= 0; --i) {
+        // Xref streams use a separate decoder/reader; until it reports
+        // completion to this object, leave negative results uncached.
+        if (!m_listStartHrefs.at(i).bIsXref) completeNegative = false;
+        const QList<QString> parts = getTrailerParts(m_listStartHrefs.at(i), pPdStruct);
+        if (!guard || !isPdStructLifetimeAlive(progressLifetime)) return {};
+        int depth = 0;
+        bool opened = false, closed = false;
+        for (const QString &part : parts) {
+            if (part == QLatin1String("<<")) { ++depth; opened = true; }
+            else if (part == QLatin1String(">>")) {
+                if (depth <= 0) { completeNegative = false; break; }
+                if (--depth == 0) { closed = true; break; }
+            }
+        }
+        if (!opened || !closed) completeNegative = false;
+        const int at = trailerKeyIndex(parts, QLatin1String("/Encrypt"));
+        if (at >= 0) {
+            result = (at + 1 < parts.size() && parts.at(at + 1) != QLatin1String("null")) ? QStringLiteral("Unknown security handler") : QString();
+            break;
+        }
+    }
+    if (guard && (!result.isEmpty() || completeNegative) && m_structureReadComplete && getReadFailureGeneration() == readFailures &&
+        isPdStructLifetimeAlive(progressLifetime) && isPdStructNotCanceled(pPdStruct) && mayCache &&
+        encryptionDevice && getDevice() == encryptionDevice && encryptionDevice->size() == encryptionSize &&
+        QFileInfo(encryptionFile->fileName()).lastModified() == encryptionModified && encryptionFile->error() == QFileDevice::NoError &&
+        getPdStructErrorString(pPdStruct).isEmpty() && getDeviceGeneration() == generation) {
+        m_encryptionCache = result;
+        m_encryptionCacheSize = encryptionSize;
+        m_encryptionCacheModified = encryptionModified;
+        m_encryptionCacheFileName = encryptionFile->fileName();
+        m_encryptionCacheValid = true;
+    }
+    return result;
 }
 
 bool XPDF::isEncrypted()
@@ -3516,6 +3635,7 @@ QString decodeDocumentInfoToken(const QByteArray &token)
 
 QString XPDF::getDocumentInfoPrimary(const QString &key, PDSTRUCT *pPdStruct)
 {
+    const quint64 readFailures = getReadFailureGeneration();
     static const QStringList keys = {QStringLiteral("Title"), QStringLiteral("Author"), QStringLiteral("Subject"), QStringLiteral("Keywords"),
                                      QStringLiteral("Creator"), QStringLiteral("Producer"), QStringLiteral("CreationDate"), QStringLiteral("ModDate")};
     const bool rootQuery = key == QLatin1String("@XmpRoot");
@@ -3690,6 +3810,7 @@ QString XPDF::getDocumentInfoPrimary(const QString &key, PDSTRUCT *pPdStruct)
         OS_STRING header = _readPDFStringPart_title(pos, 20, pPdStruct);
         if (header.nSize <= 0 || !_isObject(header.sString)) return QString();
         pos += header.nSize;
+        const qint64 dictionaryStart = pos;
         int depth = 0, arrays = 0;
         QString catalogRef; bool catalogType = false;
         for (int j = 0; j < 512 && pos < getSize(); ++j) {
@@ -3711,7 +3832,61 @@ QString XPDF::getDocumentInfoPrimary(const QString &key, PDSTRUCT *pPdStruct)
             if (rootQuery) { if (_isIndirectRef(value.sString)) catalogRef = value.sString; continue; }
             if (value.nSize <= 0 || value.nSize > 65536 || (!_isString(value.sString) && !_isHex(value.sString))) return QString();
             const QByteArray original = read_array(valuePos, value.nSize);
-            return decodeDocumentInfoToken(original);
+            const QString result = decodeDocumentInfoToken(original);
+            /* A completed direct Info dictionary can supply the other keys
+             * without resolving its xref chain again. The first occurrence of
+             * each key is authoritative, even if its value is unusable. */
+            QFileDevice *infoFile = qobject_cast<QFileDevice *>(getDevice());
+            const QFileInfo infoBefore(infoFile ? infoFile->fileName() : QString());
+            const qint64 infoSize = infoFile ? infoFile->size() : -1;
+            const QDateTime infoModified = infoBefore.lastModified();
+            QPointer<XPDF> infoOwner(this);
+            QPointer<QFileDevice> infoGuard(infoFile);
+            const PDSTRUCTLIFETIME infoLifetime = retainPdStructLifetime(pPdStruct);
+            if (!rootQuery && !offsetQuery && !result.isEmpty() && infoFile && infoBefore.isFile() && infoModified.isValid() &&
+                (!pPdStruct || isPdStructLifetimeAlive(infoLifetime)) && infoFile->error() == QFileDevice::NoError &&
+                XBinary::isPdStructNotCanceled(pPdStruct)) {
+                const quint64 generation = getDeviceGeneration();
+                qint64 cursor = dictionaryStart;
+                int dictDepth = 0, arrayDepth = 0;
+                bool complete = false, valid = true;
+                QSet<QString> seen;
+                QMap<QString, QString> collected;
+                for (int k = 0; k < 512 && infoOwner && infoGuard && (!pPdStruct || isPdStructLifetimeAlive(infoLifetime)) &&
+                                    cursor < getSize() && XBinary::isPdStructNotCanceled(pPdStruct); ++k) {
+                    OS_STRING tok = _readPDFStringPart(cursor, pPdStruct);
+                    if (!infoOwner || !infoGuard || (pPdStruct && !isPdStructLifetimeAlive(infoLifetime))) return result;
+                    if (tok.nSize <= 0 || tok.sString.isEmpty()) { valid = false; break; }
+                    cursor += tok.nSize;
+                    if (tok.sString == QLatin1String("<<")) { ++dictDepth; continue; }
+                    if (tok.sString == QLatin1String(">>")) { if (--dictDepth == 0) { complete = true; break; } continue; }
+                    if (tok.sString == QLatin1String("[")) { ++arrayDepth; continue; }
+                    if (tok.sString == QLatin1String("]")) { --arrayDepth; continue; }
+                    if (dictDepth != 1 || arrayDepth != 0 || !tok.sString.startsWith(QLatin1Char('/'))) continue;
+                    const QString field = tok.sString.mid(1);
+                    if (!keys.contains(field) || seen.contains(field)) continue;
+                    seen.insert(field);
+                    OS_STRING candidate = _readPDFStringPart(cursor, pPdStruct);
+                    if (!infoOwner || !infoGuard || (pPdStruct && !isPdStructLifetimeAlive(infoLifetime))) return result;
+                    if (candidate.nSize <= 0 || candidate.nSize > 65536 || (!_isString(candidate.sString) && !_isHex(candidate.sString))) continue;
+                    const QByteArray raw = read_array(cursor, candidate.nSize);
+                    if (!infoOwner || !infoGuard || (pPdStruct && !isPdStructLifetimeAlive(infoLifetime))) return result;
+                    if (raw.size() != candidate.nSize) { valid = false; break; }
+                    const QString text = decodeDocumentInfoToken(raw);
+                    if (!text.isEmpty()) collected.insert(field, text);
+                }
+                if (infoOwner && infoGuard && (!pPdStruct || isPdStructLifetimeAlive(infoLifetime)) &&
+                    complete && valid && m_structureReadComplete && getReadFailureGeneration() == readFailures &&
+                    generation == getDeviceGeneration() && getDevice() == infoFile && infoFile->size() == infoSize &&
+                    QFileInfo(infoFile->fileName()).lastModified() == infoModified && infoFile->error() == QFileDevice::NoError &&
+                    XBinary::isPdStructNotCanceled(pPdStruct)) {
+                    for (auto it = collected.cbegin(); it != collected.cend(); ++it) m_documentInfoPositive.insert(it.key(), it.value());
+                    for (const QString &field : keys) {
+                        if (!collected.contains(field)) m_documentInfoPrimaryAbsent.insert(field);
+                    }
+                }
+            }
+            return result;
         }
         if (rootQuery && catalogType) return catalogRef;
     }
@@ -3819,17 +3994,30 @@ QMap<QString, QString> XPDF::getXmpDocumentInfo(PDSTRUCT *pPdStruct)
 
 QString XPDF::getDocumentInfo(const QString &key, PDSTRUCT *pPdStruct)
 {
-    if (m_nDocumentInfoGeneration != getDeviceGeneration()) {
-        m_nDocumentInfoGeneration = getDeviceGeneration();
-        m_bXmpInfoScanned = false; m_xmpInfo.clear();
-        m_bStructScanned = false; m_nHeaderOffset = -2;
-        m_listStartHrefs.clear(); m_listObjectsCache.clear(); m_mapObjIdOffset.clear();
-        m_mapLatestCompressed.clear(); m_mapLatestDirect.clear();
-        m_bDecryptChecked = false; m_bDecryptReady = false; m_bDecryptOwner = false;
-        m_baDecryptPassword.clear(); m_baFileKey.clear(); m_security = XPDFCrypt::SECURITY();
+    refreshDeviceCaches();
+    QPointer<XPDF> guard(this);
+    const PDSTRUCTLIFETIME progressLifetime = retainPdStructLifetime(pPdStruct);
+    const quint64 readFailures = getReadFailureGeneration();
+    const quint64 generation = getDeviceGeneration();
+    static const QStringList cacheKeys = {QStringLiteral("Title"), QStringLiteral("Author"), QStringLiteral("Subject"), QStringLiteral("Keywords"),
+                                          QStringLiteral("Creator"), QStringLiteral("Producer"), QStringLiteral("CreationDate"), QStringLiteral("ModDate")};
+    QFileDevice *infoFile = qobject_cast<QFileDevice *>(getDevice());
+    const QFileInfo info(infoFile ? infoFile->fileName() : QString());
+    const qint64 infoSize = infoFile ? infoFile->size() : -1;
+    const QDateTime infoModified = info.lastModified();
+    const bool cacheable = cacheKeys.contains(key) && infoFile && info.isFile() && infoModified.isValid() &&
+                           infoFile->error() == QFileDevice::NoError;
+    if (cacheable && XBinary::isPdStructNotCanceled(pPdStruct) && m_documentInfoPositive.contains(key)) return m_documentInfoPositive.value(key);
+    const bool knownAbsent = cacheable && XBinary::isPdStructNotCanceled(pPdStruct) && m_documentInfoPrimaryAbsent.contains(key);
+    const QString value = knownAbsent ? QString() : getDocumentInfoPrimary(key, pPdStruct);
+    if (!guard || (pPdStruct && !isPdStructLifetimeAlive(progressLifetime))) return value;
+    if (!value.isEmpty()) {
+        if (cacheable && m_structureReadComplete && getReadFailureGeneration() == readFailures &&
+            generation == getDeviceGeneration() && getDevice() == infoFile && infoFile->size() == infoSize &&
+            QFileInfo(infoFile->fileName()).lastModified() == infoModified && infoFile->error() == QFileDevice::NoError &&
+            XBinary::isPdStructNotCanceled(pPdStruct)) m_documentInfoPositive.insert(key, value);
+        return value;
     }
-    const QString value = getDocumentInfoPrimary(key, pPdStruct);
-    if (!value.isEmpty()) return value;
     if (!m_bXmpInfoScanned) {
         m_xmpInfo = getXmpDocumentInfo(pPdStruct);
         m_bXmpInfoScanned = XBinary::isPdStructNotCanceled(pPdStruct);
