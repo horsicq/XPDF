@@ -90,6 +90,7 @@ public:
     qint64 getHeaderOffset(PDSTRUCT *pPdStruct = nullptr);
 
     QList<STARTHREF> findStartxrefs(qint64 nOffset, PDSTRUCT *pPdStruct);
+    qint32 getRTSNSecureMarkerStatus();
     QList<OBJECT> getObjectsFromStartxref(const STARTHREF *pStartxref, PDSTRUCT *pPdStruct);
     // Decode a PDF 1.5+ cross-reference stream (/Type /XRef). Fills *pbIsXrefStream when the target is a decodable xref stream.
     QList<OBJECT> getObjectsFromXrefStream(qint64 nXrefOffset, bool *pbIsXrefStream, PDSTRUCT *pPdStruct, qint64 nDecodeOutputLimit = -1);
@@ -197,6 +198,8 @@ private:
 
     // Populate the per-instance structural cache (header offset, startxrefs, object list, id->offset index).
     void scanStructure(PDSTRUCT *pPdStruct, qint64 nDecodeOutputLimit = -1);
+    qint64 findStartxrefAndRTSN(qint64 offset, PDSTRUCT *pd);
+    void resetRTSNCache();
     QList<FPART> getFilePartsWithDecodeLimit(quint32 nFileParts, qint32 nLimit, qint64 nDecodeOutputLimit, PDSTRUCT *pPdStruct);
     // Raw string-value bytes for a key ("(...)"/"<hex>" -> QByteArray); trailer /ID[0] bytes.
     static QByteArray _getRawBytesByKey(const QList<QString> *pListParts, const QString &sKey);
@@ -216,6 +219,10 @@ private:
 
 private:
     INTERNAL_INFO m_internalInfo;
+
+    quint64 m_rtsnGeneration = 0;
+    qint64 m_rtsnCovered = 0;
+    bool m_rtsnFound = false;
 
     quint64 m_nDocumentInfoGeneration = 0;
     bool m_bXmpInfoScanned = false;

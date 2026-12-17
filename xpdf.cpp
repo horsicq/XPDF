@@ -21,6 +21,7 @@
 #include "xpdf.h"
 #include "xdecompress.h"
 #include <QBuffer>
+#include <QPointer>
 #include <QXmlStreamReader>
 #include <QRegularExpression>
 #include <QTimeZone>
@@ -1856,6 +1857,56 @@ XBinary::_MEMORY_MAP XPDF::getMemoryMap(MAPMODE mapMode, PDSTRUCT *pPdStruct)
     return result;
 }
 
+void XPDF::resetRTSNCache()
+{
+    m_rtsnGeneration = getDeviceGeneration();
+    m_rtsnCovered = 0;
+    m_rtsnFound = false;
+}
+
+qint64 XPDF::findStartxrefAndRTSN(qint64 offset, PDSTRUCT *pd)
+{
+    static const QByteArray marker("obj\r<< \r/Filter /RTSN_secure \r/V 1 \r/pw (BLUEMOON)\r>> \rendobj");
+    static const QByteArray xref("startxref");
+    PDSTRUCT empty = createPdStruct();
+    if (!pd) pd = &empty;
+    const PDSTRUCTLIFETIME lifetime = retainPdStructLifetime(pd);
+    QPointer<XPDF> guardedThis(this);
+    QPointer<QIODevice> device(getDevice());
+    if (!device || !isPdStructLifetimeAlive(lifetime) || !isPdStructNotCanceled(pd)) return -1;
+    if (m_rtsnGeneration != getDeviceGeneration()) resetRTSNCache();
+    const qint64 size = getSize();
+    const quint64 generation = getDeviceGeneration();
+    qint64 pos = qMin(offset, m_rtsnCovered);
+    const qint64 chunk = 65536;
+    while (pos < size && guardedThis && device && isPdStructLifetimeAlive(lifetime) && isPdStructNotCanceled(pd)) {
+        const qint64 core = qMin(chunk, size - pos);
+        const qint64 count = qMin(size - pos, core + marker.size() - 1);
+        QByteArray bytes = read_array_process(pos, count, pd);
+        if (!guardedThis || !device || !isPdStructLifetimeAlive(lifetime)) return -1;
+        if (!isPdStructNotCanceled(pd)) return -1;
+        if (getDevice() != device || getDeviceGeneration() != generation) return -1;
+        if (bytes.size() != count) {
+            resetRTSNCache();
+            return find_signature(offset, -1, "'startxref'", nullptr, pd);
+        }
+        if (bytes.indexOf(marker) >= 0) m_rtsnFound = true;
+        if (pos <= m_rtsnCovered) m_rtsnCovered = qMax(m_rtsnCovered, pos + core);
+        const qint64 from = qMax<qint64>(0, offset - pos);
+        const int found = from <= bytes.size() ? bytes.indexOf(xref, (int)from) : -1;
+        if (found >= 0) return pos + found;
+        pos += core;
+    }
+    return -1;
+}
+
+qint32 XPDF::getRTSNSecureMarkerStatus()
+{
+    if (m_rtsnGeneration != getDeviceGeneration()) resetRTSNCache();
+    if (m_rtsnFound) return 1;
+    return m_rtsnCovered >= getSize() && getSize() >= 0 ? 0 : -1;
+}
+
 QList<XPDF::STARTHREF> XPDF::findStartxrefs(qint64 nOffset, PDSTRUCT *pPdStruct)
 {
     QList<XPDF::STARTHREF> listResult;
@@ -1863,7 +1914,7 @@ QList<XPDF::STARTHREF> XPDF::findStartxrefs(qint64 nOffset, PDSTRUCT *pPdStruct)
     const qint64 nFileSize = getSize();
 
     while (XBinary::isPdStructNotCanceled(pPdStruct)) {
-        qint64 nStartXref = find_signature(nOffset, -1, "'startxref'", nullptr, pPdStruct);  // \n \r
+        qint64 nStartXref = findStartxrefAndRTSN(nOffset, pPdStruct);
         if (nStartXref == -1) {
             break;
         }
