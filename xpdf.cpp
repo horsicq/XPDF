@@ -3693,6 +3693,7 @@ QString XPDF::getDocumentInfoPrimary(const QString &key, PDSTRUCT *pPdStruct)
     QList<QString> trailer;
     QList<STARTHREF> chain;
     QSet<qint64> visited;
+    bool encryptedDocument = false;
     STARTHREF current = m_listStartHrefs.last();
     for (int i = 0; i < 128; ++i) {
         if (visited.contains(current.nXrefOffset)) return QString();
@@ -3700,7 +3701,41 @@ QString XPDF::getDocumentInfoPrimary(const QString &key, PDSTRUCT *pPdStruct)
         chain.append(current);
         const QList<QString> parts = getTrailerParts(current, pPdStruct);
         if (parts.isEmpty()) return QString();
-        if (!encryptQuery && trailerKeyIndex(parts, QLatin1String("/Encrypt")) >= 0) return QString();
+        if (!encryptQuery && trailerKeyIndex(parts, QLatin1String("/Encrypt")) >= 0) {
+            encryptedDocument = true;
+            // Only the catalog and its XMP stream may be read without a key.
+            // Prove the active encryption dictionary is Standard security and
+            // explicitly leaves metadata clear; Info strings remain encrypted.
+            if (!rootQuery && !offsetQuery) return QString();
+            bool validOffset = false;
+            const qint64 encOffset = getDocumentInfoPrimary(QStringLiteral("@EncryptOffset"), pPdStruct).toLongLong(&validOffset);
+            if (!validOffset || encOffset < 0) return QString();
+            const XPART enc = handleXpart(encOffset, 0, 256, pPdStruct, false, &m_mapObjIdOffset);
+            auto uniqueTopLevel = [&](const QString &key) {
+                int dict = 0, array = 0, count = 0;
+                for (const QString &token : enc.listParts) {
+                    if (token == QLatin1String("<<")) ++dict;
+                    else if (token == QLatin1String(">>")) --dict;
+                    else if (token == QLatin1String("[")) ++array;
+                    else if (token == QLatin1String("]")) --array;
+                    else if (dict == 1 && array == 0 && token == key) ++count;
+                    if (dict < 0 || array < 0) return false;
+                }
+                return dict == 0 && array == 0 && count == 1;
+            };
+            const int filter = trailerKeyIndex(enc.listParts, QLatin1String("/Filter"));
+            const int metadata = trailerKeyIndex(enc.listParts, QLatin1String("/EncryptMetadata"));
+            const int version = trailerKeyIndex(enc.listParts, QLatin1String("/V"));
+            const int revision = trailerKeyIndex(enc.listParts, QLatin1String("/R"));
+            bool okVersion = false, okRevision = false;
+            const int v = version >= 0 && version + 1 < enc.listParts.size() ? enc.listParts.at(version + 1).toInt(&okVersion) : 0;
+            const int r = revision >= 0 && revision + 1 < enc.listParts.size() ? enc.listParts.at(revision + 1).toInt(&okRevision) : 0;
+            if (filter < 0 || filter + 1 >= enc.listParts.size() || enc.listParts.at(filter + 1) != QLatin1String("/Standard") ||
+                metadata < 0 || metadata + 1 >= enc.listParts.size() || enc.listParts.at(metadata + 1) != QLatin1String("false") ||
+                !okVersion || !okRevision || v < 4 || r < 4 || !uniqueTopLevel(QStringLiteral("/Filter")) ||
+                !uniqueTopLevel(QStringLiteral("/EncryptMetadata")) || !uniqueTopLevel(QStringLiteral("/V")) ||
+                !uniqueTopLevel(QStringLiteral("/R"))) return QString();
+        }
         const QString trailerKey = encryptQuery ? QStringLiteral("/Encrypt") : rootQuery || offsetQuery ? QStringLiteral("/Root") : QStringLiteral("/Info");
         if (trailer.isEmpty() && trailerKeyIndex(parts, trailerKey) >= 0) trailer = parts;
         int prevAt = trailerKeyIndex(parts, QLatin1String("/Prev"));
@@ -3789,6 +3824,7 @@ QString XPDF::getDocumentInfoPrimary(const QString &key, PDSTRUCT *pPdStruct)
     QPair<quint64, quint64> location;
     const int kind = resolveEntry(id, &authoritative, &location);
     if (kind == 0 || kind == 3 || (kind == 2 && gen != 0)) return QString();
+    if (encryptedDocument && kind == 2) return QString(); // Object streams are encrypted, even if XMP is clear.
     if (offsetQuery) {
         if (kind != 1) return QString();
         XPART part = handleXpart(authoritative, id, 512, pPdStruct, false, &m_mapObjIdOffset);
@@ -3988,12 +4024,19 @@ QMap<QString, QString> XPDF::getXmpDocumentInfo(PDSTRUCT *pPdStruct)
     const QString dc = QStringLiteral("http://purl.org/dc/elements/1.1/");
     const QString pdf = QStringLiteral("http://ns.adobe.com/pdf/1.3/");
     const QString xmp = QStringLiteral("http://ns.adobe.com/xap/1.0/");
+    const QString pdfaId = QStringLiteral("http://www.aiim.org/pdfa/ns/id/");
+    const QString pdfuaId = QStringLiteral("http://www.aiim.org/pdfua/ns/id/");
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     auto property = [&](const QStringView &ns, const QStringView &name) -> QString {
 #else
     auto property = [&](const QStringRef &ns, const QStringRef &name) -> QString {
 #endif
-        if (ns == dc) {
+        if (ns == pdfaId) {
+            if (name == QLatin1String("part")) return QStringLiteral("PDFApart");
+            if (name == QLatin1String("conformance")) return QStringLiteral("PDFAconformance");
+        } else if (ns == pdfuaId) {
+            if (name == QLatin1String("part")) return QStringLiteral("PDFUApart");
+        } else if (ns == dc) {
             if (name == QLatin1String("title")) return QStringLiteral("Title");
             if (name == QLatin1String("creator")) return QStringLiteral("Author");
             if (name == QLatin1String("description")) return QStringLiteral("Subject");
@@ -4009,6 +4052,31 @@ QMap<QString, QString> XPDF::getXmpDocumentInfo(PDSTRUCT *pPdStruct)
     };
     QXmlStreamReader reader(xml);
     int depth = 0, propDepth = -1, nodes = 0, rdfDepth = -1, descriptionDepth = -1;
+    int descriptionSerial = 0, pdfaOwner = -1, pdfuaOwner = -1;
+    bool pdfaInvalid = false, pdfuaInvalid = false;
+    bool descriptionEmptySubject = false, pdfaEmptySubject = false, pdfuaEmptySubject = false;
+    bool documentDescription = false, rdfSeen = false, multipleRdf = false;
+    QSet<QString> profileFieldsSeen;
+    auto profileField = [](const QString &field) { return field.startsWith(QLatin1String("PDFA")) || field.startsWith(QLatin1String("PDFUA")); };
+    auto markProfile = [&](const QString &field) {
+        if (!profileField(field)) return;
+        bool &invalid = field.startsWith(QLatin1String("PDFUA")) ? pdfuaInvalid : pdfaInvalid;
+        if (profileFieldsSeen.contains(field)) invalid = true;
+        profileFieldsSeen.insert(field);
+    };
+    auto insertProperty = [&](const QString &field, const QString &value) {
+        const bool isA = field == QLatin1String("PDFApart") || field == QLatin1String("PDFAconformance");
+        const bool isUA = field == QLatin1String("PDFUApart");
+        if (isA || isUA) {
+            int &owner = isA ? pdfaOwner : pdfuaOwner;
+            bool &invalid = isA ? pdfaInvalid : pdfuaInvalid;
+            bool &emptySubject = isA ? pdfaEmptySubject : pdfuaEmptySubject;
+            if (owner != -1 && owner != descriptionSerial && !(emptySubject && descriptionEmptySubject)) invalid = true;
+            if (owner == -1) emptySubject = descriptionEmptySubject;
+            owner = descriptionSerial;
+        }
+        if (!result.contains(field)) result.insert(field, value);
+    };
     QString active, content;
     bool inLi = false, liDefault = false, selectedDefault = false;
     QString liText;
@@ -4017,15 +4085,42 @@ QMap<QString, QString> XPDF::getXmpDocumentInfo(PDSTRUCT *pPdStruct)
         if (reader.isDTD() || reader.isEntityReference()) return {};
         if (reader.isStartElement()) {
             if (++depth > 64) return {};
+            if (!active.isEmpty() && profileField(active) && depth > propDepth) {
+                if (active.startsWith(QLatin1String("PDFUA"))) pdfuaInvalid = true; else pdfaInvalid = true;
+            }
             const bool rdfNamespace = reader.namespaceUri() == QLatin1String("http://www.w3.org/1999/02/22-rdf-syntax-ns#");
-            if (rdfNamespace && reader.name() == QLatin1String("RDF") && rdfDepth < 0) rdfDepth = depth;
-            if (rdfNamespace && reader.name() == QLatin1String("Description") && rdfDepth > 0 && descriptionDepth < 0) descriptionDepth = depth;
-            const QString field = descriptionDepth > 0 ? property(reader.namespaceUri(), reader.name()) : QString();
-            if (!field.isEmpty() && active.isEmpty()) { active = field; propDepth = depth; content.clear(); selectedDefault = false; }
+            if (rdfNamespace && reader.name() == QLatin1String("RDF")) {
+                if (rdfSeen) multipleRdf = true;
+                rdfSeen = true;
+                if (rdfDepth < 0) rdfDepth = depth;
+            }
+            if (rdfNamespace && reader.name() == QLatin1String("Description") && rdfDepth > 0 && descriptionDepth < 0) {
+                descriptionDepth = depth; ++descriptionSerial;
+                const auto about = reader.attributes().value(QLatin1String("http://www.w3.org/1999/02/22-rdf-syntax-ns#"), QLatin1String("about"));
+                descriptionEmptySubject = !about.isNull() && about.isEmpty();
+                documentDescription = depth == rdfDepth + 1 && descriptionEmptySubject &&
+                    !reader.attributes().hasAttribute(QLatin1String("http://www.w3.org/1999/02/22-rdf-syntax-ns#"), QLatin1String("nodeID")) &&
+                    !reader.attributes().hasAttribute(QLatin1String("http://www.w3.org/1999/02/22-rdf-syntax-ns#"), QLatin1String("ID"));
+            }
+            QString field = descriptionDepth > 0 ? property(reader.namespaceUri(), reader.name()) : QString();
+            if (profileField(field) && (!documentDescription || depth != descriptionDepth + 1)) field.clear();
+            if (profileField(field)) {
+                const auto rdfUri = QLatin1String("http://www.w3.org/1999/02/22-rdf-syntax-ns#");
+                if (reader.attributes().hasAttribute(rdfUri, QLatin1String("resource")) ||
+                    reader.attributes().hasAttribute(rdfUri, QLatin1String("parseType")) ||
+                    reader.attributes().hasAttribute(rdfUri, QLatin1String("nodeID"))) {
+                    if (field.startsWith(QLatin1String("PDFUA"))) pdfuaInvalid = true; else pdfaInvalid = true;
+                }
+            }
+            if (!field.isEmpty() && active.isEmpty()) { markProfile(field); active = field; propDepth = depth; content.clear(); selectedDefault = false; }
             for (const QXmlStreamAttribute &attribute : reader.attributes()) {
                 if (descriptionDepth < 0) continue;
-                const QString fieldAttr = property(attribute.namespaceUri(), attribute.name());
-                if (!fieldAttr.isEmpty() && !result.contains(fieldAttr) && attribute.value().size() <= 65536) result.insert(fieldAttr, attribute.value().toString());
+                QString fieldAttr = property(attribute.namespaceUri(), attribute.name());
+                if (profileField(fieldAttr) && (!documentDescription || depth != descriptionDepth)) fieldAttr.clear();
+                if (profileField(fieldAttr) && attribute.value().size() > 65536) {
+                    if (fieldAttr.startsWith(QLatin1String("PDFUA"))) pdfuaInvalid = true; else pdfaInvalid = true;
+                }
+                if (!fieldAttr.isEmpty() && attribute.value().size() <= 65536) { markProfile(fieldAttr); insertProperty(fieldAttr, attribute.value().toString()); }
             }
             if (!active.isEmpty() && reader.name() == QLatin1String("li") && reader.namespaceUri() == QLatin1String("http://www.w3.org/1999/02/22-rdf-syntax-ns#")) {
                 const QString lang = reader.attributes().value(QLatin1String("http://www.w3.org/XML/1998/namespace"), QLatin1String("lang")).toString();
@@ -4043,7 +4138,7 @@ QMap<QString, QString> XPDF::getXmpDocumentInfo(PDSTRUCT *pPdStruct)
             }
             if (depth == propDepth && !active.isEmpty()) {
                 const QString value = content.trimmed();
-                if (!value.isEmpty() && !result.contains(active)) result.insert(active, value);
+                if (!value.isEmpty()) insertProperty(active, value);
                 active.clear(); content.clear(); propDepth = -1;
             }
             if (depth == descriptionDepth) descriptionDepth = -1;
@@ -4052,6 +4147,8 @@ QMap<QString, QString> XPDF::getXmpDocumentInfo(PDSTRUCT *pPdStruct)
         }
     }
     if (reader.hasError() || !reader.atEnd() || depth != 0) return {};
+    if (pdfaInvalid || multipleRdf) { result.remove(QStringLiteral("PDFApart")); result.remove(QStringLiteral("PDFAconformance")); }
+    if (pdfuaInvalid || multipleRdf) result.remove(QStringLiteral("PDFUApart"));
     return result;
 }
 
