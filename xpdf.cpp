@@ -20,6 +20,7 @@
  */
 #include "xpdf.h"
 #include "xdecompress.h"
+#include "xlzwdecoder.h"
 #include <QBuffer>
 #include <QFileDevice>
 #include <QFileInfo>
@@ -28,6 +29,7 @@
 #include <QRegularExpression>
 #include <QTimeZone>
 #include <limits>
+#include <functional>
 #ifdef USE_PDFJSEMUL
 #include "xjsemul.h"
 #endif
@@ -146,7 +148,7 @@ XBinary::FPART makeFilePart(XBinary::FILEPART filePart, qint64 nFileOffset, qint
     return record;
 }
 
-bool decompressPdfBuffer(const QByteArray &baData, XBinary::HANDLE_METHOD handleMethod, qint64 nProcessedLimit, QByteArray *pbaResult, XBinary::PDSTRUCT *pPdStruct)
+bool decompressPdfBuffer(const QByteArray &baData, XBinary::HANDLE_METHOD handleMethod, qint64 nProcessedLimit, QByteArray *pbaResult, XBinary::PDSTRUCT *pPdStruct, int earlyChange = -1)
 {
     if (pbaResult) {
         pbaResult->clear();
@@ -192,7 +194,7 @@ bool decompressPdfBuffer(const QByteArray &baData, XBinary::HANDLE_METHOD handle
     state.mapProperties.insert(XBinary::FPART_PROP_HANDLEMETHOD, static_cast<quint32>(handleMethod));
 
     XDecompress xDecompress;
-    bool bResult = xDecompress.decompress(&state, pPdStruct);
+    bool bResult = (handleMethod == XBinary::HANDLE_METHOD_LZW_PDF && earlyChange >= 0) ? XLZWDecoder::decompress_pdf_early(&state, pPdStruct, earlyChange) : xDecompress.decompress(&state, pPdStruct);
     const bool bProgressOwnerAlive = XBinary::isPdStructLifetimeAlive(progressLifetime);
     *pbaResult = destBuffer.data();
 
@@ -3701,6 +3703,18 @@ QString XPDF::getDocumentInfoPrimary(const QString &key, PDSTRUCT *pPdStruct)
         chain.append(current);
         const QList<QString> parts = getTrailerParts(current, pPdStruct);
         if (parts.isEmpty()) return QString();
+        if (rootQuery || offsetQuery) {
+            int dict = 0, array = 0, encryptCount = 0;
+            for (const QString &token : parts) {
+                if (token == QLatin1String("<<")) ++dict;
+                else if (token == QLatin1String(">>")) --dict;
+                else if (token == QLatin1String("[")) ++array;
+                else if (token == QLatin1String("]")) --array;
+                else if (dict == 1 && array == 0 && token == QLatin1String("/Encrypt")) ++encryptCount;
+                if (dict < 0 || array < 0) return QString();
+            }
+            if (dict != 0 || array != 0 || encryptCount > 1) return QString();
+        }
         if (!encryptQuery && trailerKeyIndex(parts, QLatin1String("/Encrypt")) >= 0) {
             encryptedDocument = true;
             // Only the catalog and its XMP stream may be read without a key.
@@ -3727,14 +3741,29 @@ QString XPDF::getDocumentInfoPrimary(const QString &key, PDSTRUCT *pPdStruct)
             const int metadata = trailerKeyIndex(enc.listParts, QLatin1String("/EncryptMetadata"));
             const int version = trailerKeyIndex(enc.listParts, QLatin1String("/V"));
             const int revision = trailerKeyIndex(enc.listParts, QLatin1String("/R"));
+            const int stmFilter = trailerKeyIndex(enc.listParts, QLatin1String("/StmF"));
+            const int subFilter = trailerKeyIndex(enc.listParts, QLatin1String("/SubFilter"));
             bool okVersion = false, okRevision = false;
             const int v = version >= 0 && version + 1 < enc.listParts.size() ? enc.listParts.at(version + 1).toInt(&okVersion) : 0;
             const int r = revision >= 0 && revision + 1 < enc.listParts.size() ? enc.listParts.at(revision + 1).toInt(&okRevision) : 0;
-            if (filter < 0 || filter + 1 >= enc.listParts.size() || enc.listParts.at(filter + 1) != QLatin1String("/Standard") ||
-                metadata < 0 || metadata + 1 >= enc.listParts.size() || enc.listParts.at(metadata + 1) != QLatin1String("false") ||
-                !okVersion || !okRevision || v < 4 || r < 4 || !uniqueTopLevel(QStringLiteral("/Filter")) ||
-                !uniqueTopLevel(QStringLiteral("/EncryptMetadata")) || !uniqueTopLevel(QStringLiteral("/V")) ||
-                !uniqueTopLevel(QStringLiteral("/R"))) return QString();
+            const bool standard = filter >= 0 && filter + 1 < enc.listParts.size() && enc.listParts.at(filter + 1) == QLatin1String("/Standard") &&
+                okVersion && okRevision && ((v == 4 && r == 4) || (v == 5 && (r == 5 || r == 6))) && uniqueTopLevel(QStringLiteral("/R"));
+            const bool pubSec = filter >= 0 && filter + 1 < enc.listParts.size() && enc.listParts.at(filter + 1) == QLatin1String("/Adobe.PubSec") &&
+                okVersion && v == 4 && subFilter >= 0 && subFilter + 1 < enc.listParts.size() &&
+                enc.listParts.at(subFilter + 1) == QLatin1String("/adbe.pkcs7.s5") && uniqueTopLevel(QStringLiteral("/SubFilter"));
+            const bool clearMetadata = standard && metadata >= 0 && metadata + 1 < enc.listParts.size() &&
+                enc.listParts.at(metadata + 1) == QLatin1String("false") && uniqueTopLevel(QStringLiteral("/EncryptMetadata"));
+            const bool identity = (standard || pubSec) && stmFilter >= 0 && stmFilter + 1 < enc.listParts.size() &&
+                enc.listParts.at(stmFilter + 1) == QLatin1String("/Identity") && uniqueTopLevel(QStringLiteral("/StmF"));
+            Q_UNUSED(clearMetadata);
+            Q_UNUSED(identity);
+            if (!uniqueTopLevel(QStringLiteral("/Filter")) || !uniqueTopLevel(QStringLiteral("/V")) || (!standard && !pubSec) ||
+                (metadata >= 0 && !uniqueTopLevel(QStringLiteral("/EncryptMetadata"))) ||
+                (stmFilter >= 0 && !uniqueTopLevel(QStringLiteral("/StmF"))) ||
+                (stmFilter >= 0 && (stmFilter + 1 >= enc.listParts.size() ||
+                 !enc.listParts.at(stmFilter + 1).startsWith(QLatin1Char('/')))) ||
+                (standard && metadata >= 0 && (metadata + 1 >= enc.listParts.size() ||
+                 (enc.listParts.at(metadata + 1) != QLatin1String("false") && enc.listParts.at(metadata + 1) != QLatin1String("true"))))) return QString();
         }
         const QString trailerKey = encryptQuery ? QStringLiteral("/Encrypt") : rootQuery || offsetQuery ? QStringLiteral("/Root") : QStringLiteral("/Info");
         if (trailer.isEmpty() && trailerKeyIndex(parts, trailerKey) >= 0) trailer = parts;
@@ -3778,7 +3807,7 @@ QString XPDF::getDocumentInfoPrimary(const QString &key, PDSTRUCT *pPdStruct)
                 getObjectsFromXrefStream(entry.nXrefOffset, &valid, pPdStruct, 8 * 1024 * 1024);
                 if (!valid) return 3;
                 if (m_mapLatestDirect.contains(target)) {
-                    if (encryptQuery && target == id && m_mapLatestDirectGeneration.value(target, std::numeric_limits<quint64>::max()) != gen) return 3;
+                    if ((encryptQuery || offsetQuery) && target == id && m_mapLatestDirectGeneration.value(target, std::numeric_limits<quint64>::max()) != gen) return 3;
                     *offset = m_mapLatestDirect.value(target);
                     return *offset < 0 ? 3 : 1;
                 }
@@ -3807,7 +3836,7 @@ QString XPDF::getDocumentInfoPrimary(const QString &key, PDSTRUCT *pPdStruct)
                         bool ok = false;
                         const qint64 value = values.at(0).toLongLong(&ok);
                         if (!ok || value <= 0 || value >= getSize() || values.at(2) != QLatin1String("n")) return 3;
-                        if (encryptQuery && target == id) {
+                        if ((encryptQuery || offsetQuery) && target == id) {
                             bool validGeneration = false;
                             const quint32 entryGeneration = values.at(1).toUInt(&validGeneration);
                             if (!validGeneration || entryGeneration != gen) return 3;
@@ -3827,8 +3856,10 @@ QString XPDF::getDocumentInfoPrimary(const QString &key, PDSTRUCT *pPdStruct)
     if (encryptedDocument && kind == 2) return QString(); // Object streams are encrypted, even if XMP is clear.
     if (offsetQuery) {
         if (kind != 1) return QString();
-        XPART part = handleXpart(authoritative, id, 512, pPdStruct, false, &m_mapObjIdOffset);
-        return part.nID == id && part.nGen == gen ? QString::number(authoritative) : QString();
+        const OS_STRING header = _readPDFStringPart_title(authoritative, 40, pPdStruct);
+        if (!_isObject(header.sString) || static_cast<quint64>(getObjectID(header.sString)) != id ||
+            static_cast<quint32>(getObjectGen(header.sString)) != gen) return QString();
+        return QString::number(authoritative);
     }
     if (encryptQuery) {
         if (kind != 1) return QString();
@@ -4014,11 +4045,285 @@ QMap<QString, QString> XPDF::getXmpDocumentInfo(PDSTRUCT *pPdStruct)
     if (stream.nOffset < 0 || stream.nSize <= 0 || stream.nSize > limit || stream.nOffset > getSize() - stream.nSize) return result;
     const QByteArray raw = read_array(stream.nOffset, stream.nSize);
     QStringList filters = _resolveFilterList(&part.listParts, QStringLiteral("/Filter"), pPdStruct);
+    int directFilterCount = 0, filterDepth = 0, filterArray = 0;
+    for (const QString &token : part.listParts) {
+        if (token == QLatin1String("<<")) ++filterDepth; else if (token == QLatin1String(">>")) --filterDepth;
+        else if (token == QLatin1String("[")) ++filterArray; else if (token == QLatin1String("]")) --filterArray;
+        else if (filterDepth == 1 && filterArray == 0 && token == QLatin1String("/Filter")) ++directFilterCount;
+    }
+    const int directFilter = trailerKeyIndex(part.listParts, QStringLiteral("/Filter"));
+    if (directFilter >= 0) {
+        const QList<QString> directParts = part.listParts.mid(directFilter);
+        filters = _resolveFilterList(&directParts, QStringLiteral("/Filter"), pPdStruct);
+    }
+    if (filterDepth || filterArray || directFilterCount > 1 ||
+        (directFilterCount == 0 && !filters.isEmpty()) ||
+        (directFilterCount == 1 && (directFilter < 0 || filters.isEmpty()))) return result;
+    bool explicitIdentity = false;
+    struct XmpPredictor { int predictor = 1; int columns = 1; int colors = 1; int bits = 8; int earlyChange = 1; };
+    QList<XmpPredictor> xmpPredictors;
+    if (filters.contains(QStringLiteral("/Crypt"))) {
+        // Accept only a directly encoded first Crypt filter with an explicit
+        // Identity parameter, followed by one Flate filter (if present).
+        QList<QString> p = part.listParts;
+        int di = trailerKeyIndex(p, QStringLiteral("/DecodeParms"));
+        // Expand only parameter values, never PDF strings from encrypted objects.
+        // Each reference must resolve to a direct, active xref entry; object
+        // streams may themselves be encrypted even when XMP is clear.
+        if (di >= 0 && di + 1 < p.size()) {
+            QSet<QString> active;
+            int referenceCount = 0;
+            std::function<bool(const QList<QString> &, int &, QList<QString> &, int, bool)> expand;
+            expand = [&](const QList<QString> &in, int &pos, QList<QString> &out, int depth, bool indirect) -> bool {
+                if (depth > 32 || pos >= in.size() || out.size() >= 512 || !XBinary::isPdStructNotCanceled(pPdStruct)) return false;
+                QString token = in.at(pos++);
+                // The general tokenizer joins generation-zero references only.
+                // Join nonzero generations locally without changing other scans.
+                bool idOk = false, generationOk = false;
+                token.toULongLong(&idOk);
+                if (idOk && pos + 1 < in.size()) {
+                    in.at(pos).toUInt(&generationOk);
+                    if (generationOk && in.at(pos + 1) == QLatin1String("R")) {
+                        token += QLatin1Char(' ') + in.at(pos) + QLatin1String(" R");
+                        pos += 2;
+                    }
+                }
+                if (_isIndirectRef(token)) {
+                    const QString normalized = token.simplified();
+                    if (++referenceCount > 64 || active.contains(normalized)) return false;
+                    active.insert(normalized);
+                    bool ok = false;
+                    const qint64 objectOffset = getDocumentInfoPrimary(QStringLiteral("@XmpOffset:") + normalized, pPdStruct).toLongLong(&ok);
+                    if (!ok || objectOffset < 0 || objectOffset >= getSize()) return false;
+                    qint64 cursor = objectOffset;
+                    const OS_STRING header = _readPDFStringPart_title(cursor, 40, pPdStruct);
+                    if (header.nSize <= 0) return false;
+                    cursor += header.nSize;
+                    QList<QString> objectParts;
+                    bool ended = false;
+                    while (objectParts.size() < 512 && cursor < getSize() && cursor - objectOffset <= 65536 && XBinary::isPdStructNotCanceled(pPdStruct)) {
+                        const OS_STRING item = _readPDFStringPart(cursor, pPdStruct);
+                        if (item.nSize <= 0 || item.nSize > 65536 || cursor - objectOffset > 65536 - item.nSize) return false;
+                        cursor += item.nSize;
+                        if (item.sString == QLatin1String("endobj")) { ended = true; break; }
+                        if (item.sString.isEmpty() || item.sString == QLatin1String("stream")) return false;
+                        objectParts.append(item.sString);
+                    }
+                    if (!ended || objectParts.isEmpty()) return false;
+                    int inner = 0;
+                    const bool valid = expand(objectParts, inner, out, depth + 1, true) && inner == objectParts.size();
+                    active.remove(normalized);
+                    return valid;
+                }
+                if (indirect && (token.startsWith(QLatin1Char('(')) || (token.startsWith(QLatin1Char('<')) && token != QLatin1String("<<")))) return false;
+                if (token == QLatin1String("[") || token == QLatin1String("<<")) {
+                    const bool dictionary = token == QLatin1String("<<");
+                    const QString end = dictionary ? QStringLiteral(">>") : QStringLiteral("]");
+                    out.append(token);
+                    while (pos < in.size() && in.at(pos) != end) {
+                        if (dictionary) {
+                            const QString key = in.at(pos++);
+                            if (!key.startsWith(QLatin1Char('/')) || out.size() >= 512) return false;
+                            out.append(key);
+                        }
+                        if (!expand(in, pos, out, depth + 1, indirect)) return false;
+                    }
+                    if (pos >= in.size() || out.size() >= 512) return false;
+                    ++pos; out.append(end); return true;
+                }
+                if (token == QLatin1String("]") || token == QLatin1String(">>")) return false;
+                out.append(token);
+                return true;
+            };
+            int pos = di + 1;
+            QList<QString> expanded;
+            if (!expand(p, pos, expanded, 0, false)) return result;
+            for (int i = pos - 1; i > di; --i) p.removeAt(i);
+            for (int i = expanded.size() - 1; i >= 0; --i) p.insert(di + 1, expanded.at(i));
+        }
+        const int fi = trailerKeyIndex(p, QStringLiteral("/Filter"));
+        di = trailerKeyIndex(p, QStringLiteral("/DecodeParms"));
+        int filterCount = 0, parmsCount = 0, depth = 0, array = 0;
+        for (const QString &t : p) {
+            if (t == QLatin1String("<<")) ++depth; else if (t == QLatin1String(">>")) --depth;
+            else if (t == QLatin1String("[")) ++array; else if (t == QLatin1String("]")) --array;
+            else if (depth == 1 && array == 0) { if (t == QLatin1String("/Filter")) ++filterCount; if (t == QLatin1String("/DecodeParms")) ++parmsCount; }
+        }
+        const QStringList directParms = {QStringLiteral("<<"), QStringLiteral("/Name"), QStringLiteral("/Identity"), QStringLiteral(">>")};
+        const QStringList directDefault = {QStringLiteral("<<"), QStringLiteral(">>")};
+        const bool noParms = parmsCount == 0 && di < 0;
+        bool arrayIdentity = false;
+        if (fi >= 0 && fi + 2 < p.size() && p.at(fi + 1) == QLatin1String("[") && filters.size() >= 1 &&
+            filters.size() <= 8 && filters.first() == QLatin1String("/Crypt")) {
+            int pos = fi + 2;
+            bool valid = true;
+            for (const QString &filter : filters) {
+                if (pos >= p.size() || p.at(pos++) != filter) { valid = false; break; }
+            }
+            valid = valid && pos < p.size() && p.at(pos) == QLatin1String("]");
+            if (valid && !noParms) {
+                if (parmsCount != 1 || di < 0 || di + 1 >= p.size()) valid = false;
+                else if (p.at(di + 1) != QLatin1String("null")) {
+                    int at = di + 1;
+                    if (p.at(at++) != QLatin1String("[") || at >= p.size()) valid = false;
+                    else if (p.at(at) == QLatin1String("null")) ++at;
+                    else if (p.mid(at, directParms.size()) == directParms) at += directParms.size();
+                    else if (p.mid(at, directDefault.size()) == directDefault) at += directDefault.size();
+                    else valid = false;
+                    for (int i = 1; valid && i < filters.size(); ++i) {
+                        XmpPredictor pred;
+                        if (at >= p.size()) { valid = false; break; }
+                        if (p.at(at) == QLatin1String("null")) ++at;
+                        else if (p.at(at++) == QLatin1String("<<")) {
+                            QSet<QString> seen;
+                            while (valid && at < p.size() && p.at(at) != QLatin1String(">>")) {
+                                const QString key = p.at(at++);
+                                if (!key.startsWith(QLatin1Char('/')) || seen.contains(key) || at >= p.size()) { valid = false; break; }
+                                seen.insert(key);
+                                if (key != QLatin1String("/Predictor") && key != QLatin1String("/Columns") && key != QLatin1String("/Colors") && key != QLatin1String("/BitsPerComponent") && key != QLatin1String("/EarlyChange")) {
+                                    const QString value = p.at(at++);
+                                    if (value == QLatin1String("<<") || value == QLatin1String("[") || value == QLatin1String(">>") || value == QLatin1String("]")) valid = false;
+                                    continue;
+                                }
+                                bool ok = false; int value = p.at(at++).toInt(&ok);
+                                if (!ok) { valid = false; break; }
+                                if (key == QLatin1String("/Predictor")) pred.predictor = value;
+                                else if (key == QLatin1String("/Columns")) pred.columns = value;
+                                else if (key == QLatin1String("/Colors")) pred.colors = value;
+                                else if (key == QLatin1String("/BitsPerComponent")) pred.bits = value;
+                                else if (key == QLatin1String("/EarlyChange") && (filters.at(i) == QLatin1String("/LZWDecode") || filters.at(i) == QLatin1String("/LZW")) && (value == 0 || value == 1)) pred.earlyChange = value;
+                                else { valid = false; break; }
+                            }
+                            if (!valid || at >= p.size() || p.at(at++) != QLatin1String(">>")) valid = false;
+                            if (pred.predictor != 1 && filters.at(i) != QLatin1String("/FlateDecode") && filters.at(i) != QLatin1String("/Fl") && filters.at(i) != QLatin1String("/LZWDecode") && filters.at(i) != QLatin1String("/LZW")) valid = false;
+                        } else valid = false;
+                        xmpPredictors.append(pred);
+                    }
+                    if (valid && (at >= p.size() || p.at(at) != QLatin1String("]"))) valid = false;
+                }
+            }
+            arrayIdentity = valid;
+        }
+        const bool directIdentity = fi >= 0 && fi + 1 < p.size() && p.at(fi + 1) == QLatin1String("/Crypt") &&
+            (noParms || (parmsCount == 1 && di >= 0 && (p.mid(di + 1, directParms.size()) == directParms ||
+             p.mid(di + 1, directDefault.size()) == directDefault || (di + 1 < p.size() && p.at(di + 1) == QLatin1String("null"))))) &&
+            filters == QStringList({QStringLiteral("/Crypt")});
+        if (depth != 0 || array != 0 || filterCount != 1 || parmsCount > 1 || fi < 0 ||
+            (!arrayIdentity && !directIdentity)) return result;
+        explicitIdentity = true;
+        filters.removeFirst();
+        for (QString &filter : filters) {
+            if (filter == QLatin1String("/Fl")) filter = QStringLiteral("/FlateDecode");
+            else if (filter == QLatin1String("/A85")) filter = QStringLiteral("/ASCII85Decode");
+            else if (filter == QLatin1String("/AHx")) filter = QStringLiteral("/ASCIIHexDecode");
+            else if (filter == QLatin1String("/RL")) filter = QStringLiteral("/RunLengthDecode");
+            else if (filter == QLatin1String("/LZW")) filter = QStringLiteral("/LZWDecode");
+        }
+    }
+    if (isEncrypted() && !explicitIdentity) {
+        bool ok = false;
+        const qint64 encOffset = getDocumentInfoPrimary(QStringLiteral("@EncryptOffset"), pPdStruct).toLongLong(&ok);
+        if (!ok || encOffset < 0) return result;
+        const XPART enc = handleXpart(encOffset, 0, 256, pPdStruct, false, &m_mapObjIdOffset);
+        const int meta = trailerKeyIndex(enc.listParts, QStringLiteral("/EncryptMetadata"));
+        const int stm = trailerKeyIndex(enc.listParts, QStringLiteral("/StmF"));
+        int depth = 0, array = 0, metas = 0, stms = 0;
+        for (const QString &t : enc.listParts) {
+            if (t == QLatin1String("<<")) ++depth; else if (t == QLatin1String(">>")) --depth;
+            else if (t == QLatin1String("[")) ++array; else if (t == QLatin1String("]")) --array;
+            else if (depth == 1 && array == 0) { if (t == QLatin1String("/EncryptMetadata")) ++metas; if (t == QLatin1String("/StmF")) ++stms; }
+        }
+        const int filter = trailerKeyIndex(enc.listParts, QStringLiteral("/Filter"));
+        const bool standard = filter >= 0 && filter + 1 < enc.listParts.size() && enc.listParts.at(filter + 1) == QLatin1String("/Standard");
+        const bool metaClear = standard && metas == 1 && meta + 1 < enc.listParts.size() && enc.listParts.at(meta + 1) == QLatin1String("false");
+        const bool streamClear = stms == 0 || (stms == 1 && stm + 1 < enc.listParts.size() && enc.listParts.at(stm + 1) == QLatin1String("/Identity"));
+        bool publicMetadataClear = false;
+        if (!standard && stms == 1 && stm + 1 < enc.listParts.size()) {
+            const QList<QString> &parts = enc.listParts;
+            const QString selected = parts.at(stm + 1);
+            int cfCount = 0, cf = -1, dictDepth = 0, arrayDepth = 0;
+            for (int i = 0; i < parts.size(); ++i) {
+                const QString &t = parts.at(i);
+                if (t == QLatin1String("<<")) ++dictDepth; else if (t == QLatin1String(">>")) --dictDepth;
+                else if (t == QLatin1String("[")) ++arrayDepth; else if (t == QLatin1String("]")) --arrayDepth;
+                else if (dictDepth == 1 && arrayDepth == 0 && t == QLatin1String("/CF")) { ++cfCount; cf = i; }
+            }
+            if (selected.startsWith(QLatin1Char('/')) && cfCount == 1 && cf + 1 < parts.size() && parts.at(cf + 1) == QLatin1String("<<")) {
+                auto readDict = [&](int start, QMap<QString, int> *values) {
+                    int i = start + 1;
+                    while (i < parts.size() && parts.at(i) != QLatin1String(">>")) {
+                        const QString key = parts.at(i++);
+                        if (!key.startsWith(QLatin1Char('/')) || values->contains(key) || i >= parts.size()) return false;
+                        values->insert(key, i);
+                        const QString value = parts.at(i++);
+                        if (value == QLatin1String("<<") || value == QLatin1String("[")) {
+                            QList<QString> ends; ends.append(value == QLatin1String("<<") ? QStringLiteral(">>") : QStringLiteral("]"));
+                            while (i < parts.size() && !ends.isEmpty()) {
+                                const QString t = parts.at(i++);
+                                if (t == QLatin1String("<<")) ends.append(QStringLiteral(">>"));
+                                else if (t == QLatin1String("[")) ends.append(QStringLiteral("]"));
+                                else if (t == QLatin1String(">>") || t == QLatin1String("]")) {
+                                    if (ends.takeLast() != t) return false;
+                                }
+                            }
+                            if (!ends.isEmpty()) return false;
+                        } else if (value == QLatin1String(">>") || value == QLatin1String("]")) return false;
+                    }
+                    return i < parts.size() && parts.at(i) == QLatin1String(">>");
+                };
+                QMap<QString, int> cryptFilters;
+                if (readDict(cf + 1, &cryptFilters) && cryptFilters.contains(selected)) {
+                    const int selectedAt = cryptFilters.value(selected);
+                    if (parts.at(selectedAt) == QLatin1String("<<")) {
+                        QMap<QString, int> selectedValues;
+                        if (readDict(selectedAt, &selectedValues) && selectedValues.contains(QStringLiteral("/EncryptMetadata")))
+                            publicMetadataClear = parts.at(selectedValues.value(QStringLiteral("/EncryptMetadata"))) == QLatin1String("false");
+                    }
+                }
+            }
+        }
+        if (depth || array || (!metaClear && !streamClear && !publicMetadataClear)) return result;
+    }
     QByteArray xml;
     if (filters.isEmpty()) xml = raw;
     else {
         for (const QString &filter : filters) if (pdfFilterToHandleMethod(filter) == HANDLE_METHOD_STORE) return result;
-        if (!decompressPdfChain(raw, filters, &xml, pPdStruct, limit)) return result;
+        if (explicitIdentity && !xmpPredictors.isEmpty()) {
+            if (xmpPredictors.size() != filters.size()) return result;
+            xml = raw;
+            for (int i = 0; i < filters.size(); ++i) {
+                QByteArray next;
+                const XmpPredictor &pred = xmpPredictors.at(i);
+                if (!decompressPdfBuffer(xml, pdfFilterToHandleMethod(filters.at(i)), limit, &next, pPdStruct, pred.earlyChange)) return result;
+                if (pred.predictor != 1) {
+                    if ((pred.predictor != 2 && (pred.predictor < 10 || pred.predictor > 15)) || pred.columns <= 0 || pred.columns > 65536 || pred.colors <= 0 || pred.colors > 65536 || (pred.bits != 1 && pred.bits != 2 && pred.bits != 4 && pred.bits != 8 && pred.bits != 16)) return result;
+                    const qint64 row = (qint64(pred.columns) * pred.colors * pred.bits + 7) / 8;
+                    if (row <= 0 || row > limit || (pred.predictor == 2 ? next.size() % row : next.size() % (row + 1))) return result;
+                    if (pred.predictor >= 10) for (qint64 offset = 0; offset < next.size(); offset += row + 1) if (static_cast<quint8>(next.at(int(offset))) > 4) return result;
+                    if (pred.predictor == 2 && pred.bits != 8) {
+                        const qint64 samples = qint64(pred.columns) * pred.colors;
+                        const quint32 mask = (quint32(1) << pred.bits) - 1;
+                        for (qint64 off = 0; off < next.size(); off += row) {
+                            for (qint64 s = pred.colors; s < samples; ++s) {
+                                if ((s & 4095) == 0 && !XBinary::isPdStructNotCanceled(pPdStruct)) return result;
+                                const qint64 bit = s * pred.bits, prior = (s - pred.colors) * pred.bits;
+                                auto get = [&](qint64 b) -> quint32 {
+                                    quint32 value = 0;
+                                    for (int j = 0; j < pred.bits; ++j) value = (value << 1) | ((quint8(next.at(int(off + (b+j)/8))) >> (7-(b+j)%8)) & 1);
+                                    return value;
+                                };
+                                const quint32 value = (get(bit) + get(prior)) & mask;
+                                for (int j = 0; j < pred.bits; ++j) {
+                                    const qint64 b = bit+j; const int idx = int(off+b/8), shift = 7-int(b%8);
+                                    quint8 byte = quint8(next.at(idx)); byte = quint8((byte & ~(1U << shift)) | (((value >> (pred.bits-1-j)) & 1U) << shift)); next[idx] = char(byte);
+                                }
+                            }
+                        }
+                    } else if (!_applyPredictor(&next, pred.predictor, pred.columns, pred.colors, pred.bits)) return result;
+                }
+                xml = next;
+            }
+        } else if (!decompressPdfChain(raw, filters, &xml, pPdStruct, limit)) return result;
     }
     if (xml.size() > limit) return result;
     const QString dc = QStringLiteral("http://purl.org/dc/elements/1.1/");
