@@ -2746,6 +2746,8 @@ QList<XPDF::XPART> XPDF::getParts(qint32 nPartLimit, PDSTRUCT *pPdStruct)
         }
     }
 
+    // getParts reads dictionaries from the cached object list without decoding object streams.
+    // A read failure during this pass prevents caching the result.
     if (guard && cacheable && cacheSafeStructure() && getReadFailureGeneration() == readFailures &&
         device && getDevice() == device && getDeviceGeneration() == generation && device->size() == size &&
         QFileInfo(file->fileName()).lastModified() == modified && file->error() == QFileDevice::NoError && pPdStruct->sErrorString.isEmpty() && XBinary::isPdStructNotCanceled(pPdStruct) &&
@@ -2761,6 +2763,7 @@ QList<XPDF::XPART> XPDF::getParts(qint32 nPartLimit, PDSTRUCT *pPdStruct)
             }
             if (bytes > budget) break;
         }
+        // Repeated metadata queries use larger token limits. Evict lower limits first.
         auto it = m_partsCache.begin();
         while (bytes <= budget && bytes > budget - m_partsCacheBytes && it != m_partsCache.end() && it.key() < nPartLimit) {
             const qint32 key = it.key();
